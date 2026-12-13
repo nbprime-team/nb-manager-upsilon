@@ -1,4 +1,10 @@
 > upsilon version created by deepseek flash.
 
+## nb-manager
+
 nb-manager-upsilon 是用于 upsilon(HP Prime port) 的文件管理器。
 它能够访问计算器`C:\`上的所有数据。
+
+### 特色
+
+双栏操作，比较方便。
