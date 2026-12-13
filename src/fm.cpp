@@ -185,18 +185,94 @@ static inline bool k_is_bs(unsigned k) { return k == DK_BACKSPACE; }
 #define CJK_ADV FULL_ADV
 #define SIZE_COL_W (7 * HALF_ADV) /* widest human_size() output is "1023.9M" */
 
-/* 24-bit RGB: minimal white, near-black text and light-blue accents. */
-#define COL_BG 0xFFFFFF
-#define COL_HEAD 0xDBEAFE
-#define COL_HEAD_TX 0x111827
-#define COL_SEL 0xBFDBFE
-#define COL_SEL_TX 0x111827
-#define COL_TX 0x111827
-#define COL_DIR 0x1D4ED8
-#define COL_SZ 0x6B7280
-#define COL_FOOTBG 0xEFF6FF
-#define COL_DLGB 0x93C5FD
-#define COL_DLG 0xFFFFFF
+/* 24-bit RGB palette.  These are variables rather than constants so the header menu can
+ * switch between the light (black/white/light-blue) and night palettes at runtime. */
+static int g_col_bg = 0xFFFFFF;
+static int g_col_head = 0xDBEAFE;
+static int g_col_head_tx = 0x111827;
+static int g_col_sel = 0xBFDBFE;
+static int g_col_sel_tx = 0x111827;
+static int g_col_tx = 0x111827;
+static int g_col_dir = 0x1D4ED8;
+static int g_col_sz = 0x6B7280;
+static int g_col_footbg = 0xEFF6FF;
+static int g_col_dlgb = 0x93C5FD;
+static int g_col_dlg = 0xFFFFFF;
+static int g_col_head_idle = 0xF3F4F6;
+static int g_col_sel_idle = 0xE0F2FE;
+static int g_col_divider = 0xE5E7EB;
+static int g_col_folder = 0x60A5FA;
+static int g_col_folder_tab = 0x3B82F6;
+static int g_col_file_edge = 0x9CA3AF;
+static int g_col_scroll = 0x93C5FD;
+static int g_col_scroll_thumb = 0x2563EB;
+
+static bool g_night = false;
+
+static void apply_theme(bool night) {
+    g_night = night;
+    if (night) {
+        g_col_bg = 0x0B1220;
+        g_col_head = 0x1E3A8A;
+        g_col_head_tx = 0xF8FAFC;
+        g_col_sel = 0x1E40AF;
+        g_col_sel_tx = 0xF8FAFC;
+        g_col_tx = 0xE5E7EB;
+        g_col_dir = 0x93C5FD;
+        g_col_sz = 0x9CA3AF;
+        g_col_footbg = 0x111827;
+        g_col_dlgb = 0x60A5FA;
+        g_col_dlg = 0x1F2937;
+        g_col_head_idle = 0x111827;
+        g_col_sel_idle = 0x1E293B;
+        g_col_divider = 0x374151;
+        g_col_folder = 0x60A5FA;
+        g_col_folder_tab = 0x3B82F6;
+        g_col_file_edge = 0x9CA3AF;
+        g_col_scroll = 0x334155;
+        g_col_scroll_thumb = 0x60A5FA;
+    } else {
+        g_col_bg = 0xFFFFFF;
+        g_col_head = 0xDBEAFE;
+        g_col_head_tx = 0x111827;
+        g_col_sel = 0xBFDBFE;
+        g_col_sel_tx = 0x111827;
+        g_col_tx = 0x111827;
+        g_col_dir = 0x1D4ED8;
+        g_col_sz = 0x6B7280;
+        g_col_footbg = 0xEFF6FF;
+        g_col_dlgb = 0x93C5FD;
+        g_col_dlg = 0xFFFFFF;
+        g_col_head_idle = 0xF3F4F6;
+        g_col_sel_idle = 0xE0F2FE;
+        g_col_divider = 0xE5E7EB;
+        g_col_folder = 0x60A5FA;
+        g_col_folder_tab = 0x3B82F6;
+        g_col_file_edge = 0x9CA3AF;
+        g_col_scroll = 0x93C5FD;
+        g_col_scroll_thumb = 0x2563EB;
+    }
+}
+
+#define COL_BG g_col_bg
+#define COL_HEAD g_col_head
+#define COL_HEAD_TX g_col_head_tx
+#define COL_SEL g_col_sel
+#define COL_SEL_TX g_col_sel_tx
+#define COL_TX g_col_tx
+#define COL_DIR g_col_dir
+#define COL_SZ g_col_sz
+#define COL_FOOTBG g_col_footbg
+#define COL_DLGB g_col_dlgb
+#define COL_DLG g_col_dlg
+#define COL_HEAD_IDLE g_col_head_idle
+#define COL_SEL_IDLE g_col_sel_idle
+#define COL_DIVIDER g_col_divider
+#define COL_FOLDER g_col_folder
+#define COL_FOLDER_TAB g_col_folder_tab
+#define COL_FILE_EDGE g_col_file_edge
+#define COL_SCROLL g_col_scroll
+#define COL_SCROLL_THUMB g_col_scroll_thumb
 
 /* Viewer window.  A text file up to VIEW_BUF_MAX bytes is loaded whole, so the scrollbar
  * spans the complete file; larger files are shown one window at a time (scrolling past an
@@ -1797,21 +1873,15 @@ static void fit_tail(const char *s, int max_w, const char *prefix, char *out, in
 #define PANE_W ((SCREEN_W - PANE_GAP) / 2) /* 159 px: ~19 ASCII or 9 CJK cells */
 #define ICON_W 15                          /* icon cell in front of every name */
 #define SCROLL_W 3                         /* scrollbar strip at the pane's right edge */
-#define MENU_COUNT 7                       /* items in the long-press context menu */
+#define MENU_COUNT 7                       /* items in the item long-press menu */
+#define HEADER_MENU_COUNT 4                /* items in the header long-press menu */
 
-#define COL_HEAD_IDLE 0xF3F4F6 /* header of the inactive pane */
-#define COL_SEL_IDLE 0xE0F2FE  /* cursor of the inactive pane (text stays dark) */
-#define COL_DIVIDER 0xE5E7EB
-#define COL_FOLDER 0x60A5FA
-#define COL_FOLDER_TAB 0x3B82F6
-#define COL_FILE_EDGE 0x9CA3AF
-#define COL_SCROLL 0x93C5FD
-#define COL_SCROLL_THUMB 0x2563EB
+/* Pane colours live in the palette at the top of the file (COL_HEAD_IDLE etc.). */
 
 /* ============================================================================
  * 8. The file browser
  * ============================================================================ */
-enum Mode { MODE_LIST, MODE_VIEW, MODE_INFO, MODE_MENU, MODE_INPUT, MODE_MSG, MODE_HELP };
+enum Mode { MODE_LIST, MODE_VIEW, MODE_INFO, MODE_MENU, MODE_ABOUT, MODE_INPUT, MODE_MSG, MODE_HELP };
 
 /* One side of the dual pane view. */
 struct Panel {
@@ -1875,7 +1945,8 @@ struct Browser {
     /* On pressed inside a modal dialog: the main loop exits as soon as it regains control */
     bool quit_req;
 
-    /* context menu opened by a long press */
+    /* context menu opened by a long press (item menu or header menu) */
+    int menu_kind; /* 0 = item menu, 1 = header menu */
     int menu_target;
     int menu_sel;
     int menu_x, menu_y, menu_w, menu_h;
@@ -1887,6 +1958,7 @@ struct Browser {
     int touch_pane;
     int touch_idx;
     bool touch_in_list;
+    bool touch_in_header;
     bool touch_was_active;
     bool touch_was_selected;
     bool touch_active;
@@ -1928,6 +2000,7 @@ struct Browser {
         info_idx = -1;
         help_mode = false;
         quit_req = false;
+        menu_kind = 0;
         menu_target = -1;
         menu_sel = 0;
         menu_x = menu_y = menu_w = menu_h = 0;
@@ -1937,6 +2010,7 @@ struct Browser {
         touch_pane = -1;
         touch_idx = -1;
         touch_in_list = false;
+        touch_in_header = false;
         touch_was_active = false;
         touch_was_selected = false;
         touch_active = false;
@@ -2152,8 +2226,8 @@ struct Browser {
         txt_fit(bx + 6, y, hint, bw - 12, COL_SZ);
     }
 
-    /* Long-press context menu. */
-    static const char *menu_label(int i) {
+    /* Long-press context menus: item menu on a row, header menu on the title bar. */
+    static const char *item_menu_label(int i) {
         switch (i) {
         case 0: return UI_MENU_OPEN;
         case 1: return UI_MENU_COPY;
@@ -2165,8 +2239,23 @@ struct Browser {
         }
     }
 
+    static const char *header_menu_label(int i) {
+        switch (i) {
+        case 0: return UI_MENU_SYNC;
+        case 1: return UI_MENU_INFO;
+        case 2: return UI_MENU_NIGHT;
+        default: return UI_MENU_ABOUT;
+        }
+    }
+
+    int menu_count() const { return menu_kind == 1 ? HEADER_MENU_COUNT : MENU_COUNT; }
+
+    const char *menu_label(int i) const {
+        return menu_kind == 1 ? header_menu_label(i) : item_menu_label(i);
+    }
+
     void draw_menu_item(int i) {
-        if (i < 0 || i >= MENU_COUNT) return;
+        if (i < 0 || i >= menu_count()) return;
         int iy = menu_y + row_h + 2 + i * row_h;
         bool sel = (i == menu_sel);
         fill_rect(menu_x + 2, iy, menu_w - 4, row_h, sel ? COL_SEL : COL_DLG);
@@ -2181,7 +2270,7 @@ struct Browser {
         fill_rect(x + 1, y + 1, w - 2, h - 2, COL_DLG);
         fill_rect(x + 1, y + 1, w - 2, row_h, COL_HEAD);
         txt_fit(x + 6, y + 1, menu_name, w - 12, COL_HEAD_TX);
-        for (int i = 0; i < MENU_COUNT; ++i) draw_menu_item(i);
+        for (int i = 0; i < menu_count(); ++i) draw_menu_item(i);
     }
 
     /* Fixed line-number gutter for the code viewer. */
@@ -2591,6 +2680,62 @@ struct Browser {
         }
     }
 
+    /* About: one centred box with the product line and the real compile date. */
+    void draw_about() {
+        fill_rect(0, 0, SCREEN_W, SCREEN_H, COL_BG);
+        int bw = 280, bh = 64;
+        int bx = (SCREEN_W - bw) / 2;
+        int by = (SCREEN_H - bh) / 2;
+        fill_rect(bx + 3, by + 3, bw, bh, COL_DIVIDER);
+        fill_rect(bx, by, bw, bh, COL_DLGB);
+        fill_rect(bx + 2, by + 2, bw - 4, bh - 4, COL_DLG);
+
+        char line[64];
+        scpy(line, UI_ABOUT_TEAM, sizeof(line));
+        int w = text_width(line);
+        txt((SCREEN_W - w) / 2, by + 10, line, COL_TX);
+
+        /* __DATE__ is "Mmm dd yyyy"; make the box say yyyy-mm-dd. */
+        const char *d = __DATE__;
+        static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+        int mon = 0;
+        for (int i = 0; i < 12; ++i) {
+            if (d[0] == months[i * 3] && d[1] == months[i * 3 + 1] &&
+                d[2] == months[i * 3 + 2]) {
+                mon = i + 1;
+                break;
+            }
+        }
+        int day = (d[4] == ' ') ? (d[5] - '0')
+                                : (d[4] - '0') * 10 + (d[5] - '0');
+        int year = (d[7] - '0') * 1000 + (d[8] - '0') * 100 +
+                   (d[9] - '0') * 10 + (d[10] - '0');
+        char bd[16];
+        u2dec((unsigned)year, bd);
+        int p = slen(bd);
+        bd[p++] = '-';
+        u2dec2p((unsigned)mon, bd + p);
+        p += 2;
+        bd[p++] = '-';
+        u2dec2p((unsigned)day, bd + p);
+        p += 2;
+        bd[p] = 0;
+
+        scpy(line, UI_ABOUT_BUILD, sizeof(line));
+        scat(line, bd, sizeof(line));
+        w = text_width(line);
+        txt((SCREEN_W - w) / 2, by + 10 + text_h, line, COL_TX);
+    }
+
+    bool on_key_about(unsigned k, bool *quit) {
+        if (k == DK_ON) {
+            *quit = true;
+            return true;
+        }
+        mode = MODE_LIST;
+        return true;
+    }
+
     /* Two decimal digits with a leading zero. */
     static void u2dec2p(unsigned int v, char *out) {
         out[0] = (char)('0' + (v / 10) % 10);
@@ -2647,6 +2792,7 @@ struct Browser {
         case MODE_VIEW: draw_view(); break;
         case MODE_INFO: draw_info(); break;
         case MODE_MENU: draw_menu(); break;
+        case MODE_ABOUT: draw_about(); break;
         case MODE_INPUT: draw_input(); break;
         case MODE_MSG: draw_msg(); break;
         case MODE_HELP: draw_help(); break;
@@ -3312,7 +3458,7 @@ struct Browser {
         if (k_is_up(k)) {
             int old = menu_sel;
             --menu_sel;
-            if (menu_sel < 0) menu_sel = MENU_COUNT - 1;
+            if (menu_sel < 0) menu_sel = menu_count() - 1;
             draw_menu_item(old);
             draw_menu_item(menu_sel);
             return false; /* the two rows are repainted in place, no full menu flash */
@@ -3320,7 +3466,7 @@ struct Browser {
         if (k_is_down(k)) {
             int old = menu_sel;
             ++menu_sel;
-            if (menu_sel >= MENU_COUNT) menu_sel = 0;
+            if (menu_sel >= menu_count()) menu_sel = 0;
             draw_menu_item(old);
             draw_menu_item(menu_sel);
             return false;
@@ -3351,6 +3497,7 @@ struct Browser {
         if (idx < 0 || idx >= cur().fs.count) return;
         cur().sel = idx;
         clamp_sel(cur());
+        menu_kind = 0;
         scpy(menu_name, cur().fs.items[idx].name, sizeof(menu_name));
         menu_target = idx;
         menu_sel = 0;
@@ -3364,18 +3511,54 @@ struct Browser {
         mode = MODE_MENU;
     }
 
+    void open_header_menu() {
+        menu_kind = 1;
+        menu_target = -1;
+        menu_sel = 0;
+        scpy(menu_name, UI_MENU_HEADER, sizeof(menu_name));
+        menu_w = 200;
+        menu_h = (1 + HEADER_MENU_COUNT) * row_h + 6;
+        menu_x = (SCREEN_W - menu_w) / 2;
+        menu_y = (SCREEN_H - menu_h) / 2;
+        touch_active = false;
+        touch_hold_ms = 0;
+        draw_list();
+        mode = MODE_MENU;
+    }
+
     /* -2 = tap outside the box, -1 = title bar/inside but not an item. */
     int menu_hit(int x, int y) const {
         if (x < menu_x || x >= menu_x + menu_w || y < menu_y || y >= menu_y + menu_h) return -2;
         int rel = y - (menu_y + row_h + 2);
         if (rel < 0) return -1;
         int i = rel / row_h;
-        return (i >= 0 && i < MENU_COUNT) ? i : -1;
+        return (i >= 0 && i < menu_count()) ? i : -1;
     }
 
     void menu_activate(int item) {
-        int idx = menu_target;
+        int kind = menu_kind;
         mode = MODE_LIST;
+        if (kind == 1) {
+            switch (item) {
+            case 0:
+                sync_other();
+                break;
+            case 1:
+                info_idx = (cur().sel >= 0 && cur().sel < cur().fs.count) ? cur().sel : -1;
+                mode = MODE_INFO;
+                break;
+            case 2:
+                apply_theme(!g_night);
+                break;
+            case 3:
+                mode = MODE_ABOUT;
+                break;
+            default:
+                break;
+            }
+            return;
+        }
+        int idx = menu_target;
         if (idx < 0 || idx >= cur().fs.count) return;
         cur().sel = idx;
         clamp_sel(cur());
@@ -3424,6 +3607,13 @@ struct Browser {
         if (help_mode) {
             if (up) {
                 help_mode = false;
+                return true;
+            }
+            return false;
+        }
+        if (mode == MODE_ABOUT) {
+            if (up) {
+                mode = MODE_LIST;
                 return true;
             }
             return false;
@@ -3550,6 +3740,7 @@ struct Browser {
                 touch_long_fired = false;
                 touch_hold_ms = 0;
                 touch_pane = pane_at_x(x);
+                touch_in_header = (y < header_h);
                 touch_in_list = (y >= list_top && y < list_view_bottom);
                 touch_idx = row_at(touch_pane, y);
                 touch_was_active = (touch_pane == active);
@@ -3698,6 +3889,7 @@ struct Browser {
                 else if (mode == MODE_VIEW) acted = on_key_view(k, &quit);
                 else if (mode == MODE_INFO) acted = on_key_info(k, &quit);
                 else if (mode == MODE_MENU) acted = on_key_menu(k, &quit);
+                else if (mode == MODE_ABOUT) acted = on_key_about(k, &quit);
             }
             int tx, ty;
             bool tdown, tmoved, tup;
@@ -3710,10 +3902,14 @@ struct Browser {
 
             /* No touch event means the finger is resting still: count towards long press. */
             if (mode == MODE_LIST && touch_active && !touch_moved && !touch_long_fired) {
-                touch_hold_ms += 4;
+                touch_hold_ms += 16;
                 if (touch_hold_ms >= 500) {
                     touch_long_fired = true;
-                    if (touch_in_list && touch_idx >= 0) {
+                    if (touch_in_header) {
+                        open_header_menu();
+                        touch_suppress_up = true;
+                        acted = true;
+                    } else if (touch_in_list && touch_idx >= 0) {
                         open_menu(touch_idx);
                         touch_suppress_up = true;
                         acted = true;

@@ -61,11 +61,11 @@ with `make UNIFONT_HEX=/path/to/unifont.hex` (or point it at `unifont_jp.hex` fo
 Japanese variant).  `tools/gen_font.py` accepts `--coverage FILE` (extra ranges) and
 `--extra FILE` (extra single characters) to widen the embedded subset.
 
-> **预编译二进制 / Prebuilt binaries**：不想本地装工具链的话，直接取 GitHub Release `v1`
+> **预编译二进制 / Prebuilt binaries**：不想本地装工具链的话，直接取 GitHub Release `v1.1`
 > 的资产（`fm.elf` 中文版、`fmen.elf` 英文版）。仓库里不保存 `.elf`（见 `.gitignore`）。
 >
 > ```bash
-> gh release download v1 -R nbprime-team/nb-manager -D .
+> gh release download v1.1 -R nbprime-team/nb-manager -D .
 > ```
 
 Install to the calculator: copy `fm.elf` into the `apps` directory of the Prime's C: drive
@@ -78,13 +78,14 @@ Install to the calculator: copy `fm.elf` into the `apps` directory of the Prime'
 | Directory listing | `_wfindfirst`/`_wfindnext` (LFN) first, `_afindfirst`/`_afindnext` (8.3) only as fallback; mask 0, directories first, case-insensitive name sort |
 | Long file names | the UTF-16 long name is decoded to UTF-8 (CJK included), so Chinese names display and resolve; the DOS 8.3 name is only the fallback |
 | Dual pane | MT Manager style: two independent panes side by side (own directory, cursor, scroll); **left/right** picks the pane, the active one has the light-blue header and cursor |
-| Navigation | up/down select (hold to repeat), Enter/v opens, **Esc**/u goes up (back onto the folder you came from), **Del** deletes the selection after confirmation, **On** quits immediately (q still asks first), r refreshes both panes, **s** opens the active pane's directory in the other pane; touch: tap a row to select it (tap the selected row again to open), drag up/down to scroll pixel by pixel, long-press a row for the actions menu |
+| Navigation | up/down select (hold to repeat), Enter/v opens, **Esc**/u goes up (back onto the folder you came from), **Del** deletes the selection after confirmation, **On** quits immediately (q still asks first), r refreshes both panes, **s** opens the active pane's directory in the other pane; touch: tap a row to select it (tap the selected row again to open), drag up/down to scroll pixel by pixel, long-press a row for the action menu, or a pane title for the header menu |
 | File viewer | code/text up to 64 KB is loaded whole (larger files scroll window by window); no line wrapping, a fixed line-number gutter, pixel drag scrolling in both axes and a draggable scrollbar on the right. A hex preview has no gutter and scrolls vertically by pixels with the same scrollbar. No bottom bar; esc returns |
 | Info page | name, full path, size (human + bytes), FAT timestamp, attribute flags (D/R/H/S/A), type; no bottom status bar |
 | Delete | **Del** or **x**, recursive for directories, with the "删除中，请稍候..." dialog |
 | Copy / move | **c** copies, **o** moves the selection from the active pane into the other pane's directory, after a confirmation that shows the target (files via `_wfcopy`, directories recursive; a move is a rename on the same drive, otherwise copy + delete).  Refuses when both panes show the same directory or the target is inside the source, and asks before overwriting |
 | Rename / mkdir | **y** / **m**, with a modal text input dialog |
-| Colours | minimal white background, near-black text and light-blue accents (header `#DBEAFE`, selection `#BFDBFE`, folder icons `#60A5FA`) |
+| Colours | minimal white background, near-black text and light-blue accents (header `#DBEAFE`, selection `#BFDBFE`, folder icons `#60A5FA`); **night mode** switches to a dark palette |
+| Header menu | long-press a pane title bar: sync the other pane to this directory, info, night mode, about |
 | Layout | per pane: path bar (shows the tail of long paths), 11 rows of icon + name, scrollbar; bottom status bar with position, full name, size and date of the active selection (not shown on the info page); **help/h** shows the key guide |
 
 Differences from the Python version, deliberately:
