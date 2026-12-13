@@ -62,7 +62,7 @@ Japanese variant).  `tools/gen_font.py` accepts `--coverage FILE` (extra ranges)
 `--extra FILE` (extra single characters) to widen the embedded subset.
 
 > **预编译二进制 / Prebuilt binaries**：不想本地装工具链的话，直接取 GitHub Release `v1`
-> 的资产（`fmen.elf` 英文版、`fm_stripped.elf`）。仓库里不保存 `.elf`（见 `.gitignore`）。
+> 的资产（`fm.elf` 中文版、`fmen.elf` 英文版）。仓库里不保存 `.elf`（见 `.gitignore`）。
 >
 > ```bash
 > gh release download v1 -R nbprime-team/nb-manager -D .
