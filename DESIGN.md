@@ -65,7 +65,7 @@ Japanese variant).  `tools/gen_font.py` accepts `--coverage FILE` (extra ranges)
 > 的资产（`fm.elf` 中文版、`fmen.elf` 英文版）。仓库里不保存 `.elf`（见 `.gitignore`）。
 >
 > ```bash
-> gh release download v1.1 -R nbprime-team/nb-manager -D .
+> gh release download v1.1 -R nbprime-team/nb-manager-upsilon -D .
 > ```
 
 Install to the calculator: copy `fm.elf` into the `apps` directory of the Prime's C: drive
