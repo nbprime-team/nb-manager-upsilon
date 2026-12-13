@@ -49,6 +49,7 @@ DEFINES   += -DFM_BOOT_TRACE -DFM_DRAW_TRACE -DFM_KEY_DEBUG
 endif
 DEFINES   += $(DEFINES_EXTRA)
 # -DFM_NO_CJK drops the CJK glyph table (ASCII-only build)
+# -DFM_NO_FB draws through FillRect instead of the direct LCD framebuffer
 # -DFM_NO_LOG  drops the log file entirely (trace goes to the screen)
 INCLUDES  := -I$(G1SDK)/include -I. -I$(FONT_DIR) -I$(GB_DIR) -Isrc -Ilang
 COMMON_FLAGS := $(CPU_FLAGS) $(OPT_FLAGS) $(DEFINES) $(INCLUDES) \
@@ -123,17 +124,25 @@ fmen.elf: $(EN_OBJS)
 	$(SIZE) $@
 	$(OBJCOPY) -j ER_RO -j ER_RW -j ER_ZI $@ clean_fmen.elf
 	$(CROSS)strip -s clean_fmen.elf -o fmen_stripped.elf
-	@sz=$$($(SIZE) $@ | awk 'NR==2{print $$1+$$2}'); echo "app size: $$sz / 1048576 bytes"
+	@sz=$$($(SIZE) $@ | awk 'NR==2{print $$1+$$2+$$3}'); echo "app size: $$sz / 1048576 bytes (text+data+bss)"
 
 # GNU Unifont subset (43k glyphs: ASCII/Latin + all CJK Unified Ideographs + symbols).
 font: $(FONT_DATA) $(EN_FONT)
 
-$(EN_FONT): tools/gen_gb2312.py $(CJK_CHARS)
-	$(PYTHON) tools/gen_gb2312.py --no-han --outdir $(EN_DIR) --ui-outdir $(EN_DIR)
+# The UI glyph set is scanned from src/ and lang/, so the tables follow the strings.
+FONT_DEPS := tools/gen_gb2312.py $(wildcard lang/*.h)
 
-$(FONT_DATA): tools/gen_gb2312.py $(CJK_CHARS)
-	$(PYTHON) tools/gen_gb2312.py --hex $(UNIFONT_JP) --ascii-hex $(UNIFONT_HEX) \
-	    --chars $(CJK_CHARS) --outdir $(GB_DIR)
+# Regenerating from a missing Unifont file used to succeed with zero glyphs and produce a
+# binary that drew only placeholder boxes; fail loudly instead.
+$(EN_FONT): $(FONT_DEPS)
+	@test -f "$(UNIFONT_HEX)" || { echo "ERROR: $(UNIFONT_HEX) not found (run: apt-get install unifont, or set UNIFONT_HEX=...)"; exit 1; }
+	$(PYTHON) tools/gen_gb2312.py --no-han --ascii-hex $(UNIFONT_HEX) \
+	    --outdir $(EN_DIR) --ui-outdir $(EN_DIR)
+
+$(FONT_DATA): $(FONT_DEPS)
+	@test -f "$(UNIFONT_HEX)" || { echo "ERROR: $(UNIFONT_HEX) not found (run: apt-get install unifont, or set UNIFONT_HEX=...)"; exit 1; }
+	$(PYTHON) tools/gen_gb2312.py --hex $(UNIFONT_HEX) --fallback-hex $(UNIFONT_JP) \
+	    --ascii-hex $(UNIFONT_HEX) --outdir $(GB_DIR) --ui-outdir $(FONT_DIR)
 
 build/font/%.o: build/font/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -143,7 +152,7 @@ $(BUILD_DIR)/src/fm.o: $(FONT_DATA) src/font5x7.inc
 fm.elf: $(ALL_OBJS)
 	@mkdir -p $(BUILD_DIR)
 	$(LD) $(LDFLAGS_APP) -o $@ $^ $(LDLIBS)
-	@sz=$$($(SIZE) $@ | awk 'NR==2{print $$1+$$2}'); \
+	@sz=$$($(SIZE) $@ | awk 'NR==2{print $$1+$$2+$$3}'); \
 	if [ $$sz -gt 1048576 ]; then \
 	  echo "ERROR: fm.elf is $$sz bytes; the app window is 1048576 bytes (0x30900000-0x31000000)."; \
 	  echo "       The font table is compiled in; check for an accidentally large table."; exit 1; \

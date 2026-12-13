@@ -123,6 +123,112 @@ int main(void) {
             }
     check(ink_top >= 0 && ink_bot <= 15, "draw_text stays inside the 16px cell");
 
+    /* ---- direct framebuffer path (no FillRect syscalls) ---- */
+    {
+        static unsigned int fb[320 * 240];
+        memset(fb, 0, sizeof(fb));
+        g_fb.base = fb;
+        g_fb.stride = 320;
+        g_fb.ready = true;
+        reset_clip();
+        fill_rect(1, 2, 2, 3, 0x112233);
+        check(fb[2 * 320 + 1] == 0xFF112233u && fb[4 * 320 + 2] == 0xFF112233u,
+              "direct fill writes 0xAARRGGBB pixels");
+        check(fb[2 * 320 + 3] == 0 && fb[5 * 320 + 1] == 0,
+              "direct fill stays inside the requested rectangle");
+        set_clip(0, 0, 10, 10);
+        fill_rect(9, 9, 5, 5, 0xABCDEF);
+        check(fb[9 * 320 + 9] == 0xFFABCDEFu && fb[10 * 320 + 10] == 0,
+              "direct fill honours the drawing clip");
+        reset_clip();
+        g_fb.ready = false;
+        g_fb.base = 0;
+    }
+
+    /* ---- viewer line parsing / hex rows / scrollbar geometry ---- */
+    {
+        Browser &b = g_browser;
+        const char sample[] = "one\r\n\nthree\n";
+        memcpy(b.vbuf, sample, sizeof(sample) - 1);
+        b.vwin_off = 0;
+        b.vwin_len = (unsigned)(sizeof(sample) - 1);
+        b.vgb = false;
+        b.vhex = false;
+        b.view_parse();
+        check(b.nvlines == 3, "viewer splits CRLF/LF lines (3 lines)");
+        check(b.vlines[0].len == 3 && !memcmp(b.vbuf + b.vlines[0].off, "one", 3),
+              "viewer keeps the first line without its CR");
+        check(b.vlines[1].len == 0, "viewer keeps an empty line");
+        check(b.vlines[2].len == 5 && !memcmp(b.vbuf + b.vlines[2].off, "three", 5),
+              "viewer keeps the last LF-terminated line");
+
+        const unsigned char gb[] = {0xD6, 0xD0};
+        check(text_width_n(gb, 2, true) == 16, "text_width_n decodes GB2312 (16 px)");
+        check(text_width_n((const unsigned char *)"ABC", 3, false) == 24,
+              "text_width_n counts ASCII bytes (24 px)");
+
+        /* ASCII bytes inside a GB2312 file must render as ASCII, not missing boxes. */
+        static unsigned char ascii_utf8[1200], ascii_gb[1200];
+        memset(g_rgb, 0, (size_t)fb_w * fb_h * 3);
+        draw_text_n(0, 0, (const unsigned char *)"ASCII", 5, false, 0xFFFFFF);
+        memcpy(ascii_utf8, g_rgb, sizeof(ascii_utf8));
+        memset(g_rgb, 0, (size_t)fb_w * fb_h * 3);
+        draw_text_n(0, 0, (const unsigned char *)"ASCII", 5, true, 0xFFFFFF);
+        memcpy(ascii_gb, g_rgb, sizeof(ascii_gb));
+        check(!memcmp(ascii_utf8, ascii_gb, sizeof(ascii_utf8)),
+              "ASCII in a GB2312 line draws the same glyphs");
+
+        b.vwin_off = 0x10;
+        b.vwin_len = 8;
+        memcpy(b.vbuf, "ABCDEFGH", 8);
+        char hx[64];
+        int hlen = b.hex_row(0, hx, sizeof(hx));
+        check(hlen == 37 && !memcmp(hx, "0010 41 42 43 44 45 46 47 48 ABCDEFGH", 37),
+              "hex row has address, bytes and ASCII columns");
+
+        b.vwhole = true;
+        b.vhex = false;
+        b.nvlines = 100;
+        b.vscroll_y = 0;
+        int th, ty;
+        b.view_thumb(&th, &ty);
+        check(th >= VIEW_SCROLL_MIN && th <= b.view_body_h() && ty == b.view_body_top(),
+              "scrollbar thumb starts at the top");
+        b.vscroll_y = b.view_max_scroll();
+        b.view_thumb(&th, &ty);
+        check(ty + th == b.view_body_top() + b.view_body_h(),
+              "scrollbar thumb ends at the bottom");
+
+        /* Draw a full viewer frame and confirm the scrollbar is actually on screen:
+         * the thumb is dark blue and the track below it is light blue. */
+        b.vname[0] = 'x';
+        b.vname[1] = 0;
+        b.vsize = 1000;
+        b.vwin_off = 0;
+        b.vwin_len = 1000;
+        b.vwhole = true;
+        b.vhex = false;
+        b.vgb = false;
+        b.nvlines = 100;
+        b.vline_base = 0;
+        b.vmax_w = 0;
+        b.vscroll_y = 0;
+        b.vxoff = 0;
+        for (int i = 0; i < 100; ++i) {
+            b.vlines[i].off = 0;
+            b.vlines[i].len = 0;
+        }
+        memset(g_rgb, 0, (size_t)fb_w * fb_h * 3);
+        b.draw_view();
+        int sx = SCREEN_W - VIEW_SCROLL_W / 2;
+        const unsigned char *thumb = g_rgb + ((b.view_body_top() + 3) * fb_w + sx) * 3;
+        const unsigned char *track = g_rgb + ((b.view_body_top() + 180) * fb_w + sx) * 3;
+        check(thumb[0] == 0x25 && thumb[1] == 0x63 && thumb[2] == 0xEB,
+              "viewer draws the scrollbar thumb");
+        check(track[0] == 0xDB && track[1] == 0xEA && track[2] == 0xFE,
+              "viewer draws the scrollbar track");
+    }
+
     dump_text("Copy 1.5K", 0);
     dump_text("\xE9\xA1\xB9\xE7\x9B\xAE" " 1.5K", 0);
     dump_text("café Ünïcödé", 0);

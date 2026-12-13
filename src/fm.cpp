@@ -3,11 +3,11 @@
  *
  * This is a port of the Python file manager (FileManager.hpappdir/fm.py) to C++ on top of
  * the G1 SDK (Project Muteki syscalls + besta_fixes).  Layout, colours, key bindings and
- * behaviour follow the Python original; the only intended visual change is the text size:
- * everything is drawn with an embedded 5x7 ASCII font / 12px CJK font ("small font")
- * instead of the firmware's default text size.
+ * behaviour follow the Python original.  All text is drawn from embedded GNU Unifont
+ * bitmaps (8x16 ASCII, 16x16 CJK) plus a GB2312 table, straight into the LCD framebuffer
+ * when the firmware exposes it.
  *
- * Build:  make            -> obj/armfir.elf + fm.elf (external app for a:\programs\misc)
+ * Build:  make            -> fm.elf + fmen.elf (external apps, linked at 0x30900000)
  *         make firmware   -> armfir.elf built at 0x30600000
  *
  * Keys (HP Prime physical keycodes as reported by Besta's ui_event primitive -- see KMAP_*
@@ -167,7 +167,8 @@ static inline bool k_is_bs(unsigned k) { return k == DK_BACKSPACE; }
  * 163 glyphs: ASCII 8x16 (Unifont ships a half-width ASCII face) plus the interface's
  * CJK/graphic glyphs at 16x16.  Total ink data is under 4 KB, so -- unlike the 900 KB blob
  * that was unstable on this device -- the tables are small static data in the image.
- * Text is drawn only with rgbSetColor + FillRect; no firmware font/text API is called.
+ * Text is drawn from embedded bitmaps (direct framebuffer or FillRect); no firmware
+ * font/text API is called.
  */
 #ifdef FM_LANG_EN
 #include "ui_en.h"
@@ -184,23 +185,33 @@ static inline bool k_is_bs(unsigned k) { return k == DK_BACKSPACE; }
 #define CJK_ADV FULL_ADV
 #define SIZE_COL_W (7 * HALF_ADV) /* widest human_size() output is "1023.9M" */
 
-/* 24-bit RGB, exactly the Python original's palette. */
+/* 24-bit RGB: minimal white, near-black text and light-blue accents. */
 #define COL_BG 0xFFFFFF
-#define COL_HEAD 0x1E3A8A
-#define COL_HEAD_TX 0xFFFFFF
-#define COL_SEL 0x3B82F6
-#define COL_SEL_TX 0xFFFFFF
-#define COL_TX 0x111111
+#define COL_HEAD 0xDBEAFE
+#define COL_HEAD_TX 0x111827
+#define COL_SEL 0xBFDBFE
+#define COL_SEL_TX 0x111827
+#define COL_TX 0x111827
 #define COL_DIR 0x1D4ED8
 #define COL_SZ 0x6B7280
-#define COL_FOOTBG 0xE5E7EB
-#define COL_DLGB 0x374151
-#define COL_DLG 0xF3F4F6
+#define COL_FOOTBG 0xEFF6FF
+#define COL_DLGB 0x93C5FD
+#define COL_DLG 0xFFFFFF
 
-#define VIEW_CHUNK 2048
+/* Viewer window.  A text file up to VIEW_BUF_MAX bytes is loaded whole, so the scrollbar
+ * spans the complete file; larger files are shown one window at a time (scrolling past an
+ * edge loads the neighbouring window).  The buffer is parsed in place: vlines[] stores
+ * byte ranges into it, so a long line costs no extra memory and horizontal scrolling can
+ * reach every character without wrapping. */
+#define VIEW_BUF_MAX (64 * 1024)
+#define VIEW_HEX_CHUNK 4096
+#define VIEW_LINE_CAP 4096
 /* Viewer line pitch: one 16 px glyph row plus 2 px so descenders and the next line never
  * touch (10 px was too tight and made the text look overlapped). */
 #define VIEW_LINE_H 18
+/* Width of the draggable scrollbar at the right edge of the viewer. */
+#define VIEW_SCROLL_W 9
+#define VIEW_SCROLL_MIN 20
 
 /* GB2312 (and the GBK subset that shares its layout) decoding: a lead byte 0xA1..0xF7
  * followed by a trail byte 0xA1..0xFE maps through gb2312_map.  Chinese source files on the
@@ -329,6 +340,47 @@ static int utf16_of(const char *s, UTF16 *out, int cap_units) {
             cp = (cp << 6) | ((unsigned char)s[i] & 0x3F);
         if (cp > 0xFFFF) cp = '?'; /* no surrogate pairs in this UI */
         out[o++] = (UTF16)cp;
+    }
+    out[o] = 0;
+    return o;
+}
+
+/* UTF-16LE -> UTF-8 conversion for long filenames.  The LFN field of find_context_t is
+ * UTF-16 (including CJK and surrogate pairs); names are stored as UTF-8 everywhere else in
+ * the app, so this is the one place that decodes them. */
+static int utf8_of_utf16(const UTF16 *s, char *out, int cap) {
+    if (cap <= 0) return 0;
+    int o = 0;
+    for (int i = 0; s[i] && i < 512; ++i) {
+        unsigned int cp = s[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+            unsigned int lo = s[i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                ++i;
+            } else {
+                cp = 0xFFFD;
+            }
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            cp = 0xFFFD;
+        }
+        int n = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        if (o + n >= cap) break;
+        if (n == 1) {
+            out[o++] = (char)cp;
+        } else if (n == 2) {
+            out[o++] = (char)(0xC0 | (cp >> 6));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        } else if (n == 3) {
+            out[o++] = (char)(0xE0 | (cp >> 12));
+            out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            out[o++] = (char)(0xF0 | (cp >> 18));
+            out[o++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        }
     }
     out[o] = 0;
     return o;
@@ -696,34 +748,15 @@ public:
     /* One _wfindfirst/_wfindnext pass with an attribute mask. */
     /* Copy the entry name out of the find context.
      *
-     * Both the ASCII and the LFN find syscalls fill the same context.  The LFN field is
-     * UTF-16 (the Python version preferred it, so extended characters survive), while the
-     * 8.3 field is a plain char string.  Which one carries the name depends on the
-     * firmware, so the encoding is detected instead of assumed: a UTF-16 string has a NUL
-     * high byte after every character. */
+     * filename_lfn is UTF-16 (see find_context_t in the SDK); decode it to the UTF-8 the
+     * rest of the app uses, including CJK and surrogate pairs.  Only fall back to the DOS
+     * 8.3 field when the LFN pointer is absent/empty.  The old high-byte heuristic treated
+     * every CJK name as a plain char string, so Chinese names fell back to the 8.3 alias
+     * (which is where the "_" names and the failing copy/open came from). */
     void entry_name(const find_context_t *ctx, char *out, int cap) {
         out[0] = 0;
-        if (!ctx->filename_lfn && !ctx->filename) return;
-
         if (ctx->filename_lfn) {
-            const unsigned char *raw = (const unsigned char *)ctx->filename_lfn;
-            int wide = 1;
-            for (int i = 0; i < 32; ++i) {
-                if (raw[i * 2 + 0] == 0) break; /* end of a UTF-16 string */
-                if (raw[i * 2 + 1] != 0) {
-                    wide = 0; /* high bytes set -> it is a plain char string */
-                    break;
-                }
-            }
-            if (wide) {
-                int o = 0;
-                for (int i = 0; ctx->filename_lfn[i] && o < cap - 1; ++i) {
-                    unsigned int c = ctx->filename_lfn[i];
-                    out[o++] = (c < 0x80) ? (char)c : '?';
-                }
-                out[o] = 0;
-                if (o) return;
-            }
+            if (utf8_of_utf16(ctx->filename_lfn, out, cap) > 0) return;
         }
         if (ctx->filename) scpy(out, ctx->filename, cap);
     }
@@ -809,9 +842,9 @@ public:
         return added;
     }
 
-    /* Directory listing.  The Python version merged three attribute masks because a single
-     * mask could miss entries; mask 0 ("everything") is what the SDK's own file browser
-     * uses, so it is tried first here and the wide variants only act as a fallback. */
+    /* Directory listing.  Prefer the wide find syscall: it is the one documented to fill
+     * the UTF-16 long filename, which is what makes Chinese names render and resolve.
+     * Fall back to the ASCII 8.3 find only when the wide variant finds nothing. */
     void list_dir(const char *path_opt) {
         clear();
         char pattern[MAX_PATH];
@@ -826,7 +859,8 @@ public:
         } else if (n && pattern[n - 1] != '*') {
             scat(pattern, "\\*.*", MAX_PATH);
         }
-        scan_ascii(pattern);
+        scan_wide(pattern);
+        if (!count) scan_ascii(pattern);
 #ifdef FM_LIST_EXTRA_MASKS
         /* Belt and braces for firmwares that filter on the attribute mask. */
         if (!count) {
@@ -867,7 +901,6 @@ public:
             }
         }
 #endif
-        if (!count) scan_wide(pattern);
         sort_entries();
     }
 
@@ -1076,6 +1109,28 @@ public:
         return true;
     }
 
+    /* Number of newlines before `limit`, i.e. the 0-based file line that starts there. */
+    int count_lines_before(const char *full, unsigned int limit) {
+        UTF16 um[8];
+        utf16_of("rb", um, 8);
+        file_descriptor_t *f = __wfopen((UTF16 *)uw(full), um);
+        if (!f) return 0;
+        static unsigned char buf[512];
+        unsigned int left = limit;
+        int lines = 0;
+        while (left) {
+            unsigned int step = left > sizeof(buf) ? (unsigned int)sizeof(buf) : left;
+            size_t got = _fread(buf, 1, step, f);
+            if (!got) break;
+            for (size_t i = 0; i < got; ++i)
+                if (buf[i] == '\n') ++lines;
+            if (got < step) break;
+            left -= step;
+        }
+        _fclose(f);
+        return lines;
+    }
+
     /* read a chunk of a file (Python: read_file_chunk) */
     int read_chunk(const char *full, unsigned int offset, unsigned int size, unsigned char *buf) {
         UTF16 um[8];
@@ -1122,8 +1177,14 @@ unsigned char Fs::scratch_flags[2][8][MAX_ENTRIES];
  * ============================================================================ */
 struct Input {
     volatile unsigned keycode;
-    volatile int tap_x, tap_y;
-    volatile bool tap_pending;
+    /* Small touch queue: down/move/up are kept in order so a tap that happens while the
+     * main loop is busy (or right after a long-press menu opens) is not lost. */
+    struct TouchEv {
+        unsigned char type; /* 1 = down, 2 = move, 8 = up */
+        short x, y;
+    };
+    volatile TouchEv tq[64];
+    volatile int tq_head, tq_tail;
 
     unsigned prev_key;
     int held;
@@ -1134,13 +1195,31 @@ struct Input {
 
     Input() {
         keycode = 0;
-        tap_x = tap_y = -1;
-        tap_pending = false;
+        tq_head = tq_tail = 0;
         prev_key = 0;
         held = 0;
         repeat_key = 0;
         repeat_held_ms = 0;
         repeat_next_ms = 0;
+    }
+
+    void push_touch(int type, int x, int y) {
+        /* Coalesce consecutive move events so a slow redraw cannot overflow the queue
+         * and lose the following up (which would leave a tap unprocessed). */
+        if (type == 2 && tq_head != tq_tail) {
+            int prev = (tq_head - 1) & 63;
+            if (tq[prev].type == 2) {
+                tq[prev].x = (short)x;
+                tq[prev].y = (short)y;
+                return;
+            }
+        }
+        int next = (tq_head + 1) & 63;
+        if (next == tq_tail) tq_tail = (tq_tail + 1) & 63; /* full: drop the oldest */
+        tq[tq_head].type = (unsigned char)type;
+        tq[tq_head].x = (short)x;
+        tq[tq_head].y = (short)y;
+        tq_head = next;
     }
 
     thread_t *thread;
@@ -1173,18 +1252,12 @@ struct Input {
                     in->keycode = ptr[8] >> 16;
                 } else if (type == 0x100000) {
                     in->keycode = 0;
-                } else if (type == 0x1) {
-                    in->tap_x = (int)(ptr[8] >> 16);
-                    in->tap_y = (int)ptr[9];
-                    in->tap_pending = true;
-                } else if (type == 0x8) {
-                    unsigned x = ptr[8] >> 16;
-                    unsigned y = ptr[9];
-                    if (x < SCREEN_W && y < SCREEN_H) {
-                        in->tap_x = (int)x;
-                        in->tap_y = (int)y;
-                        in->tap_pending = true;
-                    }
+                } else if (type == 0x1) { /* touch down */
+                    in->push_touch(1, (int)(ptr[8] >> 16), (int)ptr[9]);
+                } else if (type == 0x2) { /* touch move */
+                    in->push_touch(2, (int)(ptr[8] >> 16), (int)ptr[9]);
+                } else if (type == 0x8) { /* touch up */
+                    in->push_touch(8, (int)(ptr[8] >> 16), (int)ptr[9]);
                 }
             }
         }
@@ -1215,13 +1288,9 @@ struct Input {
         unsigned type = ptr[7];
         if (type == 0x10 || type == 0x100000)
             keycode = (type == 0x10) ? (ptr[8] >> 16) : 0;
-        else if (type == 0x1 || type == 0x8) {
-            unsigned x = ptr[8] >> 16, y = ptr[9];
-            if (x < SCREEN_W && y < SCREEN_H) {
-                tap_x = (int)x;
-                tap_y = (int)y;
-                tap_pending = true;
-            }
+        else if (type == 0x1 || type == 0x2 || type == 0x8) {
+            int t = (type == 0x1) ? 1 : (type == 0x2) ? 2 : 8;
+            push_touch(t, (int)(ptr[8] >> 16), (int)ptr[9]);
         }
     }
 
@@ -1230,7 +1299,7 @@ struct Input {
      * held (auto repeat after FM_REPEAT_DELAY, then every FM_REPEAT_PERIOD), so holding
      * up/down scrolls continuously instead of moving one row. */
     unsigned wait_key(int timeout_ms) {
-        for (int t = 0; t < timeout_ms; t += 8) {
+        for (int t = 0; t < timeout_ms; t += 4) {
             poll_events();
             unsigned k = keycode;
             if (k) {
@@ -1242,7 +1311,7 @@ struct Input {
                     repeat_next_ms = FM_REPEAT_DELAY;
                     return k;
                 }
-                repeat_held_ms += 8;
+                repeat_held_ms += 4;
                 if (repeat_held_ms >= repeat_next_ms) {
                     repeat_next_ms += FM_REPEAT_PERIOD;
                     return k;
@@ -1253,8 +1322,8 @@ struct Input {
                 repeat_held_ms = 0;
                 repeat_next_ms = 0;
             }
-            if (tap_pending) return 0;
-            OSSleep(8);
+            if (tq_head != tq_tail) return 0;
+            OSSleep(4);
         }
         return 0;
     }
@@ -1269,28 +1338,209 @@ struct Input {
         repeat_next_ms = 0;
     }
 
-    bool take_tap(int *x, int *y) {
-        if (!tap_pending) return false;
-        *x = tap_x;
-        *y = tap_y;
-        tap_pending = false;
+    /* Pop one touch event in order. */
+    bool take_touch(int *x, int *y, bool *down, bool *moved, bool *up) {
+        if (tq_head == tq_tail) return false;
+        unsigned char type = tq[tq_tail].type;
+        *x = tq[tq_tail].x;
+        *y = tq[tq_tail].y;
+        tq_tail = (tq_tail + 1) & 63;
+        *down = (type != 8);
+        *moved = (type == 2);
+        *up = (type == 8);
         return true;
+    }
+
+    /* Modal dialogs only need to know that the screen was touched. */
+    bool consume_touch() {
+        bool any = (tq_head != tq_tail);
+        tq_tail = tq_head;
+        return any;
     }
 };
 
 /* ============================================================================
  * 6. Text rendering: embedded bitmaps, no firmware font calls
  * ============================================================================ */
-static void fill_rect(int x, int y, int w, int h, int color) {
-    if (w <= 0 || h <= 0) return;
+/* Optional direct framebuffer path.
+ *
+ * FillRect is a syscall per call, and one screen of 8x16 bitmap text is thousands of tiny
+ * FillRect calls -- that is what made dragging the viewer crawl.  The firmware exposes the
+ * actual LCD surface through GetActiveLCD(); the G1 samples (doom, Nofrendo) write 32-bit
+ * 0xAARRGGBB pixels straight into window1_bufferstart, so the same path lets us draw a
+ * whole frame with plain memory writes.  If the surface is unavailable or uses another
+ * pixel depth we leave g_fb.ready false and every helper falls back to FillRect. */
+struct FbState {
+    unsigned int *base;
+    int stride;
+    bool ready;
+};
+static FbState g_fb = {0, 0, false};
+/* Current ink colour; kept here so the fallback can call rgbSetColor exactly once. */
+static int g_color = 0xFFFFFF;
+
+/* Log what GetActiveLCD()/its indirect target actually looks like.  Keeping this in the
+ * boot log is what makes a fallback diagnosable on the device: the fields below are the
+ * ones the G1 samples (Doom/Nofrendo) read from LCD_MAGIC. */
+static void fb_log_candidate(const char *tag, void *surface) {
+    char m[192], num[16], hx[12];
+    scpy(m, "fb: ", sizeof(m));
+    scat(m, tag, sizeof(m));
+    uintptr_t a = (uintptr_t)surface;
+    if (!surface) {
+        scat(m, " null\n", sizeof(m));
+        LOG(m);
+        return;
+    }
+    if (a < 0x30000000u || a >= 0x32000000u) {
+        scat(m, " pointer outside G1 RAM\n", sizeof(m));
+        LOG(m);
+        return;
+    }
+    unsigned short *hdr = (unsigned short *)surface;
+    scat(m, " w=", sizeof(m));
+    u2dec(hdr[1], num);
+    scat(m, num, sizeof(m));
+    scat(m, " h=", sizeof(m));
+    u2dec(hdr[2], num);
+    scat(m, num, sizeof(m));
+    scat(m, " bits=", sizeof(m));
+    u2dec(hdr[3], num);
+    scat(m, num, sizeof(m));
+    scat(m, " pitch=", sizeof(m));
+    u2dec(hdr[4], num);
+    scat(m, num, sizeof(m));
+    if (hdr[3] == 32) {
+        unsigned int base = *(unsigned int *)((unsigned char *)surface + 16);
+        u2hex(base, 8, hx);
+        hx[8] = 0;
+        scat(m, " base=0x", sizeof(m));
+        scat(m, hx, sizeof(m));
+    } else {
+        scat(m, " (not a 32-bit surface)", sizeof(m));
+    }
+    scat(m, "\n", sizeof(m));
+    LOG(m);
+}
+
+static bool fb_accept(void *surface) {
+    if (!surface) return false;
+    /* The whole G1 RAM window (kernel, app and buffers) lives in 0x30000000..0x31FFFFFF.
+     * Refusing anything outside it turns a bogus pointer shape into the FillRect fallback
+     * instead of a data abort. */
+    uintptr_t addr = (uintptr_t)surface;
+    if (addr < 0x30000000u || addr >= 0x32000000u) return false;
+    unsigned short *hdr = (unsigned short *)surface;
+    /* LCD_MAGIC starts with SomeVal, x_res, y_res, pixel_bits, bytes_per_line;
+     * lcd_surface_t starts with magic, width, height, depth, xsize.  The layout is the same
+     * after the first field, but SomeVal/magic differ between firmware builds, so it is not
+     * used as a gate -- the geometry below is what identifies a usable 32-bit surface. */
+    int w = hdr[1], h = hdr[2], bits = hdr[3], pitch = hdr[4];
+    if (w < SCREEN_W || w > 2048 || h < SCREEN_H || h > 2048 || bits != 32) return false;
+    if (pitch == 0)
+        pitch = w * 4; /* some LCD_MAGIC copies leave bytes_per_line unset */
+    else if (pitch < w * 4 || pitch > w * 4 + 4096)
+        return false;
+    unsigned int base = *(unsigned int *)((unsigned char *)surface + 16);
+    uintptr_t baddr = (uintptr_t)base;
+    if ((base & 3u) || baddr < 0x30000000u || baddr >= 0x32000000u) return false;
+    g_fb.base = (unsigned int *)base;
+    g_fb.stride = pitch / 4;
+    g_fb.ready = true;
+    /* Keep the firmware's own colour state sensible for the rare Printf/WriteString
+     * (boot trace), even though our drawing bypasses those helpers. */
+    rgbSetColor(0x111827);
+    rgbSetBkColor(0xFFFFFF);
+    return true;
+}
+
+static void fb_init() {
+#if defined(__arm__) && !defined(FM_NO_FB)
+    unsigned char *p = (unsigned char *)GetActiveLCD();
+    if (!p) {
+        LOG("fb: GetActiveLCD returned null, using FillRect\n");
+        return;
+    }
+    /* Three shapes are seen in the wild: lcd_t* (surface at +0), LCD_MAGIC* (direct),
+     * and LCD_MAGIC** (the older samples).  Try the value itself first, then the value it
+     * points to.  fb_accept() validates geometry and range, so a wrong shape is rejected
+     * without touching a bad framebuffer. */
+    fb_log_candidate("lcd", p);
+    if (fb_accept(p)) {
+        LOG("fb: direct surface accepted\n");
+        return;
+    }
+    uintptr_t paddr = (uintptr_t)p;
+    if (paddr >= 0x30000000u && paddr < 0x32000000u) {
+        uintptr_t q = *(uintptr_t *)p;
+        fb_log_candidate("indirect", (void *)q);
+        if (fb_accept((void *)q)) {
+            LOG("fb: indirect surface accepted\n");
+            return;
+        }
+    }
+    LOG("fb: no usable 32-bit surface, using FillRect\n");
+#endif
+}
+
+/* Drawing clip, in screen pixels.  The list panes set it to their content area so a
+ * pixel-scrolled row is cut at the header/status instead of painting over them. */
+static int g_clip_x0 = 0, g_clip_y0 = 0;
+static int g_clip_x1 = SCREEN_W - 1, g_clip_y1 = SCREEN_H - 1;
+
+static void reset_clip() {
+    g_clip_x0 = 0;
+    g_clip_y0 = 0;
+    g_clip_x1 = SCREEN_W - 1;
+    g_clip_y1 = SCREEN_H - 1;
+}
+
+static void set_clip(int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) {
+        g_clip_x1 = g_clip_x0 - 1;
+        g_clip_y1 = g_clip_y0 - 1;
+        return;
+    }
     int x1 = x + w - 1, y1 = y + h - 1;
-    if (x >= SCREEN_W || y >= SCREEN_H || x1 < 0 || y1 < 0) return; /* fully off panel */
     if (x < 0) x = 0;
     if (y < 0) y = 0;
     if (x1 >= SCREEN_W) x1 = SCREEN_W - 1;
     if (y1 >= SCREEN_H) y1 = SCREEN_H - 1;
-    rgbSetColor(color);
+    g_clip_x0 = x;
+    g_clip_y0 = y;
+    g_clip_x1 = x1;
+    g_clip_y1 = y1;
+}
+
+/* Fill a clipped span with the current ink colour (g_color / rgbSetColor). */
+static void fill_span(int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    int x1 = x + w - 1, y1 = y + h - 1;
+    if (x < g_clip_x0) x = g_clip_x0;
+    if (y < g_clip_y0) y = g_clip_y0;
+    if (x1 > g_clip_x1) x1 = g_clip_x1;
+    if (y1 > g_clip_y1) y1 = g_clip_y1;
+    if (x > x1 || y > y1) return;
+    if (g_fb.ready) {
+        unsigned int c = 0xFF000000u | ((unsigned int)g_color & 0xFFFFFFu);
+        for (int yy = y; yy <= y1; ++yy) {
+            unsigned int *row = g_fb.base + yy * g_fb.stride;
+            for (int xx = x; xx <= x1; ++xx) row[xx] = c;
+        }
+        return;
+    }
     FillRect((short)x, (short)y, (short)x1, (short)y1, 0);
+}
+
+static inline void set_ink(int color) {
+    g_color = color;
+    if (!g_fb.ready) rgbSetColor(color);
+}
+
+static void fill_rect(int x, int y, int w, int h, int color) {
+    if (w <= 0 || h <= 0) return;
+    set_ink(color);
+    fill_span(x, y, w, h);
 }
 
 /* Glyph lookup in the GB2312 table (7445 sorted entries). */
@@ -1327,10 +1577,10 @@ static const uf_glyph_t *glyph_of(unsigned int cp) {
     return 0;
 }
 
-/* Draw one Unifont glyph (rows are MSB first, `w` is 8 or 16 px). */
-static void draw_glyph_at(int x, int top, const uf_glyph_t *g, int color) {
+/* Draw one Unifont glyph (rows are MSB first, `w` is 8 or 16 px).  The caller selects the
+ * ink colour once per line, so this does not touch rgbSetColor in a loop. */
+static void draw_glyph_at(int x, int top, const uf_glyph_t *g) {
     if (!g) return;
-    rgbSetColor(color);
     for (int r = 0; r < g->n; ++r) {
         unsigned int bits = g->rows[r];
         int y = top + g->off + r;
@@ -1343,12 +1593,7 @@ static void draw_glyph_at(int x, int top, const uf_glyph_t *g, int color) {
             }
             int c2 = c;
             while (c2 + 1 < g->w && ((bits >> (15 - (c2 + 1))) & 1)) ++c2;
-            int x0 = x + c, x1 = x + c2;
-            if (x1 >= 0 && x0 < SCREEN_W) {
-                if (x0 < 0) x0 = 0;
-                if (x1 >= SCREEN_W) x1 = SCREEN_W - 1;
-                FillRect((short)x0, (short)y, (short)x1, (short)y, 0);
-            }
+            fill_span(x + c, y, c2 - c + 1, 1);
             c = c2 + 1;
         }
     }
@@ -1362,13 +1607,19 @@ static void draw_missing(int x, int top, int adv, int color) {
     fill_rect(x + adv - 3, top + 3, 1, 11, color);
 }
 
-/* Advance: 8 px for the half-width ASCII face, 16 px for wide glyphs. */
-static int char_adv(const char *s, int *used) {
-    unsigned int cp = utf8_next(s, used);
+/* Advance for one decoded codepoint: 8 px for the half-width ASCII face, 16 px for wide
+ * glyphs. */
+static int char_adv_cp(unsigned int cp) {
+    if (cp == 0x3000) return FULL_ADV; /* ideographic space (blank, not in the tables) */
     const uf_glyph_t *g = glyph_of(cp);
     if (g) return g->w;
     if (gb_glyph_of(cp)) return FULL_ADV;
     return HALF_ADV;
+}
+
+/* Advance: 8 px for the half-width ASCII face, 16 px for wide glyphs. */
+static int char_adv(const char *s, int *used) {
+    return char_adv_cp(utf8_next(s, used));
 }
 
 static int text_width(const char *s) {
@@ -1380,25 +1631,72 @@ static int text_width(const char *s) {
     return w;
 }
 
-/* Draw one line of UTF-8 text; `top` is the top of the 17 px cell. */
-static int draw_text(int x, int top, const char *s, int color) {
-    int cx = x;
-    int used;
-    for (int i = 0; s[i];) {
-        unsigned int cp = utf8_next(s + i, &used);
+/* Width of a byte range (viewer lines are stored as ranges into the chunk buffer, not as
+ * NUL-terminated strings).  `gb` selects GB2312 instead of UTF-8. */
+static int text_width_n(const unsigned char *s, int n, bool gb) {
+    int w = 0, i = 0;
+    while (i < n) {
+        unsigned int cp;
+        int used = 1;
+        if (gb && s[i] < 0x80) {
+            cp = s[i];
+        } else if (gb) {
+            cp = gb2312_decode(s + i, &used);
+        } else {
+            cp = utf8_next((const char *)(s + i), &used);
+        }
+        if (used < 1) used = 1;
+        if (i + used > n) used = n - i;
         i += used;
         if (cp == '\n' || cp == '\r') continue;
+        w += char_adv_cp(cp);
+    }
+    return w;
+}
+
+/* Draw a byte range of text; `top` is the top of the 17 px cell.  Glyphs completely left
+ * of the clip are skipped without touching the framebuffer, which is what makes horizontal
+ * pixel scrolling of a very long line cheap. */
+static int draw_text_n(int x, int top, const unsigned char *s, int n, bool gb, int color) {
+    int cx = x;
+    int i = 0;
+    set_ink(color);
+    while (i < n) {
+        unsigned int cp;
+        int used = 1;
+        if (gb && s[i] < 0x80) {
+            cp = s[i];
+        } else if (gb) {
+            cp = gb2312_decode(s + i, &used);
+        } else {
+            cp = utf8_next((const char *)(s + i), &used);
+        }
+        if (used < 1) used = 1;
+        if (i + used > n) used = n - i;
+        i += used;
+        if (cp == '\n' || cp == '\r') continue;
+        /* Blank glyphs have no ink, so the font generator leaves them out of the table;
+         * without this they fell through to the "missing" box. */
+        if (cp == ' ' || cp == 0x3000) {
+            cx += (cp == ' ') ? HALF_ADV : FULL_ADV;
+            continue;
+        }
+        int adv = char_adv_cp(cp);
+        if (cx + adv <= g_clip_x0) {
+            cx += adv;
+            continue;
+        }
+        if (cx > g_clip_x1) break;
         const uf_glyph_t *g = glyph_of(cp);
         if (g) {
-            draw_glyph_at(cx, top, g, color);
+            draw_glyph_at(cx, top, g);
             cx += g->w;
         } else {
-            const gb_glyph_t *gb = gb_glyph_of(cp);
-            if (gb) {
-                rgbSetColor(color);
-                for (int r = 0; r < gb->n; ++r) {
-                    unsigned int bits = gb->rows[r];
-                    int y = top + gb->off + r;
+            const gb_glyph_t *gbt = gb_glyph_of(cp);
+            if (gbt) {
+                for (int r = 0; r < gbt->n; ++r) {
+                    unsigned int bits = gbt->rows[r];
+                    int y = top + gbt->off + r;
                     if (!bits || y < 0 || y >= SCREEN_H) continue;
                     int c = 0;
                     while (c < 16) {
@@ -1408,12 +1706,7 @@ static int draw_text(int x, int top, const char *s, int color) {
                         }
                         int c2 = c;
                         while (c2 + 1 < 16 && ((bits >> (15 - (c2 + 1))) & 1)) ++c2;
-                        int x0 = cx + c, x1 = cx + c2;
-                        if (x1 >= 0 && x0 < SCREEN_W) {
-                            if (x0 < 0) x0 = 0;
-                            if (x1 >= SCREEN_W) x1 = SCREEN_W - 1;
-                            FillRect((short)x0, (short)y, (short)x1, (short)y, 0);
-                        }
+                        fill_span(cx + c, y, c2 - c + 1, 1);
                         c = c2 + 1;
                     }
                 }
@@ -1425,6 +1718,11 @@ static int draw_text(int x, int top, const char *s, int color) {
         }
     }
     return cx - x;
+}
+
+/* Draw one NUL-terminated line of UTF-8 text. */
+static int draw_text(int x, int top, const char *s, int color) {
+    return draw_text_n(x, top, (const unsigned char *)s, slen(s), false, color);
 }
 
 /* Truncate `s` to max_w pixels, appending `suffix` (port of fit_text). */
@@ -1459,62 +1757,149 @@ static void fit_text(const char *s, int max_w, const char *suffix, char *out, in
     scat(out, suffix, cap);
 }
 
+/* Keep the END of `s` within max_w pixels, prefixing `prefix` when something was cut.
+ * Paths read best this way: the directory you are in is the part that matters. */
+static void fit_tail(const char *s, int max_w, const char *prefix, char *out, int cap) {
+    out[0] = 0;
+    if (max_w <= 0) return;
+    if (text_width(s) <= max_w) {
+        scpy(out, s, cap);
+        return;
+    }
+    int budget = max_w - text_width(prefix);
+    int i = 0;
+    while (s[i]) {
+        int used;
+        char_adv(s + i, &used);
+        i += used;
+        if (text_width(s + i) <= budget) break;
+    }
+    scpy(out, prefix, cap);
+    scat(out, s + i, cap);
+}
+
 /* ============================================================================
- * 7. Dialogs / text input
+ * 7. Dual pane layout (MT Manager style)
+ *
+ *   +-------------------+--+-------------------+
+ *   | C:\APPS  (active) |  | C:\     (idle)    |  header: one path bar per pane
+ *   |[] folder        | |  |[] folder          |
+ *   |== file.txt =====| |  |   file.txt        |  rows: icon + name, scrollbar
+ *   |   ...             |  |   ...             |
+ *   +-------------------+--+-------------------+
+ *   | 3/12 file.txt               1.5K  date   |  status bar: the active selection
+ *   +------------------------------------------+
+ *
+ * Both panes are complete browsers (own directory, cursor and scroll).  left/right picks a
+ * pane, and copy/move always go from the active pane into the other pane's directory.
  * ============================================================================ */
-struct Ui;
+#define PANE_GAP 2
+#define PANE_W ((SCREEN_W - PANE_GAP) / 2) /* 159 px: ~19 ASCII or 9 CJK cells */
+#define ICON_W 15                          /* icon cell in front of every name */
+#define SCROLL_W 3                         /* scrollbar strip at the pane's right edge */
+#define MENU_COUNT 7                       /* items in the long-press context menu */
+
+#define COL_HEAD_IDLE 0xF3F4F6 /* header of the inactive pane */
+#define COL_SEL_IDLE 0xE0F2FE  /* cursor of the inactive pane (text stays dark) */
+#define COL_DIVIDER 0xE5E7EB
+#define COL_FOLDER 0x60A5FA
+#define COL_FOLDER_TAB 0x3B82F6
+#define COL_FILE_EDGE 0x9CA3AF
+#define COL_SCROLL 0x93C5FD
+#define COL_SCROLL_THUMB 0x2563EB
 
 /* ============================================================================
  * 8. The file browser
  * ============================================================================ */
-enum Mode { MODE_LIST, MODE_VIEW, MODE_INFO, MODE_INPUT, MODE_MSG, MODE_HELP };
+enum Mode { MODE_LIST, MODE_VIEW, MODE_INFO, MODE_MENU, MODE_INPUT, MODE_MSG, MODE_HELP };
+
+/* One side of the dual pane view. */
+struct Panel {
+    Fs fs;
+    int sel;
+    int scroll_y; /* pixel scroll offset inside the pane's list */
+    Panel() {
+        sel = 0;
+        scroll_y = 0;
+    }
+};
 
 struct Browser {
-    Fs fs;
+    Panel pane[2];
+    int active; /* 0 = left, 1 = right */
     Input in;
 
     Mode mode;
     Mode back_mode;
 
-    int sel;
-    int scroll_top;
-
-    /* layout (mirrors fm.py: derived from the text height) */
+    /* layout */
     int text_h;
     int row_h;
     int header_h;
-    int footer_h;
+    int status_h;
     int list_top;
     int list_bottom;
+    int list_view_bottom; /* list_top + nrows*row_h: the pixel-scrolled viewport */
     int nrows;
-    int foot_line_h;
-    int foot_lines;
 
     /* viewer state */
     char vname[MAX_NAME];
+    char vfull[MAX_PATH];
     unsigned int vsize;
-    unsigned int voff;
-    int vtop;
-    char vlines[64][88];
+    unsigned int vwin_off; /* file offset of vbuf[0] */
+    unsigned int vwin_len; /* bytes loaded in vbuf */
+    bool vwhole;           /* the buffer holds the complete file */
+    bool vgb;              /* decode the window as GB2312 instead of UTF-8 */
+    int vscroll_y;         /* pixel scroll offset (no line wrapping) */
+    int vxoff;             /* horizontal pixel scroll */
+    int vmax_w;            /* widest loaded line, for clamping vxoff */
+    int vline_base;        /* file line number of the first loaded line, 0-based */
+    bool vhex;             /* the window is shown as a hex dump: no gutter */
+    struct VLine {
+        unsigned short off;
+        unsigned short len;
+    };
+    unsigned char vbuf[VIEW_BUF_MAX + 16];
+    VLine vlines[VIEW_LINE_CAP];
     int nvlines;
+    /* Draggable scrollbar at the right edge. */
+    bool sb_drag;
+    int sb_grab;
 
-    /* info page */
+    /* info page (always about the active pane) */
     int info_idx;
 
     /* help page (any key returns to the listing) */
     bool help_mode;
 
-    /* copy mode */
-    bool copying;
-    char copy_src[MAX_PATH];
-    char copy_src_name[MAX_NAME];
-    bool copy_src_is_dir;
+    /* On pressed inside a modal dialog: the main loop exits as soon as it regains control */
+    bool quit_req;
 
-    /* message dialog */
-    char msg_title[96];
+    /* context menu opened by a long press */
+    int menu_target;
+    int menu_sel;
+    int menu_x, menu_y, menu_w, menu_h;
+    char menu_name[MAX_NAME];
+
+    /* touch gesture state (pixel scrolling, tap, long press) */
+    int touch_start_x, touch_start_y;
+    int touch_last_x, touch_last_y;
+    int touch_pane;
+    int touch_idx;
+    bool touch_in_list;
+    bool touch_was_active;
+    bool touch_was_selected;
+    bool touch_active;
+    bool touch_moved;
+    bool touch_long_fired;
+    bool touch_suppress_up;
+    int touch_hold_ms;
+
+    /* message dialog: title, optional detail line, hint */
+    char msg_title[128];
+    char msg_detail[MAX_PATH + 16];
     char msg_hint[96];
     int msg_timeout_ms;
-
 
     /* text input dialog */
     char in_prompt[64];
@@ -1523,37 +1908,62 @@ struct Browser {
     bool in_ok;
 
     Browser() {
+        active = 0;
         mode = MODE_LIST;
         back_mode = MODE_LIST;
-        sel = 0;
-        scroll_top = 0;
-        voff = 0;
-        vtop = 0;
+        vwin_off = 0;
+        vwin_len = 0;
+        vwhole = false;
+        vgb = false;
+        vscroll_y = 0;
+        vxoff = 0;
+        vmax_w = 0;
+        vline_base = 0;
+        vhex = false;
         nvlines = 0;
+        sb_drag = false;
+        sb_grab = 0;
+        vname[0] = 0;
+        vfull[0] = 0;
         info_idx = -1;
-        copying = false;
         help_mode = false;
+        quit_req = false;
+        menu_target = -1;
+        menu_sel = 0;
+        menu_x = menu_y = menu_w = menu_h = 0;
+        menu_name[0] = 0;
+        touch_start_x = touch_start_y = 0;
+        touch_last_x = touch_last_y = 0;
+        touch_pane = -1;
+        touch_idx = -1;
+        touch_in_list = false;
+        touch_was_active = false;
+        touch_was_selected = false;
+        touch_active = false;
+        touch_moved = false;
+        touch_long_fired = false;
+        touch_suppress_up = false;
+        touch_hold_ms = 0;
+        msg_title[0] = msg_detail[0] = msg_hint[0] = 0;
         msg_timeout_ms = 0;
         in_len = 0;
         in_ok = false;
         vsize = 0;
-        copy_src[0] = 0;
-        copy_src_name[0] = 0;
-        copy_src_is_dir = false;
-        text_h = TEXT_CELL_H;
-        row_h = text_h;
-        foot_line_h = text_h;
-        foot_lines = 0;
-        header_h = text_h + 2;
-        footer_h = 0; /* no permanent footer */
+        text_h = TEXT_CELL_H;          /* 17 */
+        row_h = text_h + 1;            /* 18: a little air between rows */
+        header_h = text_h + 2;         /* 19 */
+        status_h = text_h + 2;         /* 19 */
         list_top = header_h;
-        list_bottom = SCREEN_H - 2;
-        nrows = (list_bottom - list_top) / row_h;
+        list_bottom = SCREEN_H - status_h;
+        nrows = (list_bottom - list_top) / row_h; /* 11 rows per pane */
+        list_view_bottom = list_top + nrows * row_h;
     }
 
-    /* ---------------- drawing primitives ---------------- */
-    void clear_screen(int color) { fill_rect(0, 0, SCREEN_W, SCREEN_H, color); }
+    Panel &cur() { return pane[active]; }
+    Panel &oth() { return pane[active ^ 1]; }
+    static int pane_x(int p) { return p ? PANE_W + PANE_GAP : 0; }
 
+    /* ---------------- drawing primitives ---------------- */
     void txt(int x, int y, const char *s, int color) { draw_text(x, y, s, color); }
 
     void txt_fit(int x, int y, const char *s, int max_w, int color) {
@@ -1568,123 +1978,570 @@ struct Browser {
     }
 
     /* ---------------- list view ---------------- */
-    void clamp_sel() {
-        int n = fs.count;
+    int view_h() const { return nrows * row_h; }
+
+    /* Keep the pixel scroll offset inside the rows that exist. */
+    void clamp_scroll(Panel &p) {
+        int max = p.fs.count * row_h - view_h();
+        if (max < 0) max = 0;
+        if (p.scroll_y > max) p.scroll_y = max;
+        if (p.scroll_y < 0) p.scroll_y = 0;
+    }
+
+    void clamp_sel(Panel &p) {
+        int n = p.fs.count;
         if (n == 0) {
-            sel = 0;
-            scroll_top = 0;
+            p.sel = 0;
+            p.scroll_y = 0;
             return;
         }
-        if (sel < 0) sel = 0;
-        if (sel >= n) sel = n - 1;
-        if (sel < scroll_top) scroll_top = sel;
-        else if (sel >= scroll_top + nrows) scroll_top = sel - nrows + 1;
+        if (p.sel < 0) p.sel = 0;
+        if (p.sel >= n) p.sel = n - 1;
+        int top = p.sel * row_h;
+        int bot = top + row_h;
+        if (top < p.scroll_y) p.scroll_y = top;
+        else if (bot > p.scroll_y + view_h()) p.scroll_y = bot - view_h();
+        clamp_scroll(p);
+    }
+
+    void scroll_pane(Panel &p, int delta) {
+        p.scroll_y += delta;
+        clamp_scroll(p);
+    }
+
+    /* Small MT-style icons, drawn with FillRect like everything else. */
+    void draw_folder_icon(int x, int y) {
+        fill_rect(x + 1, y + 4, 6, 2, COL_FOLDER_TAB);
+        fill_rect(x + 1, y + 6, 12, 8, COL_FOLDER);
+    }
+
+    void draw_file_icon(int x, int y, int bg) {
+        fill_rect(x + 2, y + 3, 10, 12, COL_FILE_EDGE);
+        fill_rect(x + 3, y + 4, 8, 10, bg);
+        fill_rect(x + 4, y + 7, 6, 1, COL_FILE_EDGE);
+        fill_rect(x + 4, y + 10, 6, 1, COL_FILE_EDGE);
+    }
+
+    void draw_pane(int p) {
+        Panel &pn = pane[p];
+        bool act = (p == active);
+        int x0 = pane_x(p);
+
+        fill_rect(x0, 0, PANE_W, header_h, act ? COL_HEAD : COL_HEAD_IDLE);
+        char path[MAX_PATH * 2];
+        fit_tail(pn.fs.cwd, PANE_W - 6, "~", path, sizeof(path));
+        txt(x0 + 3, 1, path, COL_HEAD_TX);
+
+        bool scrolls = pn.fs.count > nrows;
+        int name_w = PANE_W - ICON_W - 4 - (scrolls ? SCROLL_W + 1 : 0);
+        int start = pn.scroll_y / row_h;
+        int off = pn.scroll_y % row_h;
+
+        /* Repaint one row at a time (background and content in the same pass).  The
+         * previous full-screen clear made every redraw flash white; rows are also clipped
+         * to the viewport so a partially scrolled row cannot paint over the header. */
+        set_clip(x0, list_top, PANE_W, view_h());
+        for (int r = 0; r <= nrows; ++r) {
+            int y = list_top + r * row_h - off;
+            if (y >= list_view_bottom) break;
+            int i = start + r;
+            bool is_sel = (i >= 0 && i < pn.fs.count && i == pn.sel);
+            int row_bg = is_sel ? (act ? COL_SEL : COL_SEL_IDLE) : COL_BG;
+            fill_rect(x0, y, PANE_W, row_h, row_bg);
+            if (i < 0 || i >= pn.fs.count) continue;
+            Entry &it = pn.fs.items[i];
+            bool hot = is_sel && act;
+            if (it.is_dir) draw_folder_icon(x0 + 1, y);
+            else draw_file_icon(x0 + 1, y, row_bg);
+            int col = hot ? COL_SEL_TX : (it.is_dir ? COL_DIR : COL_TX);
+            txt_fit(x0 + 1 + ICON_W, y + 1, it.name, name_w, col);
+        }
+
+        if (pn.fs.count == 0) txt(x0 + 4, list_top + 2, UI_EMPTY_DIR, COL_SZ);
+
+        if (scrolls) {
+            int track = view_h();
+            int total = pn.fs.count * row_h;
+            int thumb = track * track / total;
+            if (thumb < 8) thumb = 8;
+            int max = total - track;
+            int pos = max > 0 ? (track - thumb) * pn.scroll_y / max : 0;
+            fill_rect(x0 + PANE_W - SCROLL_W, list_top + pos, SCROLL_W, thumb, COL_SCROLL);
+        }
+        reset_clip();
+
+        /* the 4 px strip between the last full row and the status bar */
+        fill_rect(x0, list_view_bottom, PANE_W, list_bottom - list_view_bottom, COL_BG);
+    }
+
+    /* Bottom bar: position, full name and size/date of the active pane's selection. */
+    void draw_status() {
+        int y = list_bottom;
+        fill_rect(0, y, SCREEN_W, status_h, COL_FOOTBG);
+        fill_rect(0, y, SCREEN_W, 1, COL_DIVIDER);
+        Panel &pn = cur();
+        char pos[24], num[12];
+        u2dec(pn.fs.count ? (unsigned)(pn.sel + 1) : 0u, pos);
+        scat(pos, "/", sizeof(pos));
+        u2dec((unsigned)pn.fs.count, num);
+        scat(pos, num, sizeof(pos));
+        int x = 3;
+        txt(x, y + 2, pos, COL_SZ);
+        x += text_width(pos) + HALF_ADV;
+        if (pn.sel >= pn.fs.count) return;
+
+        Entry &it = pn.fs.items[pn.sel];
+        char info[48];
+        if (it.is_dir) scpy(info, UI_STATUS_DIR, sizeof(info));
+        else human_size(it.size, info, sizeof(info));
+        if (it.mtime) {
+            char t[24];
+            format_mtime(it.mtime, t);
+            scat(info, "  ", sizeof(info));
+            scat(info, t, sizeof(info));
+        }
+        int iw = text_width(info);
+        txt_right(SCREEN_W - 3, y + 2, info, COL_SZ);
+        txt_fit(x, y + 2, it.name, SCREEN_W - 3 - iw - HALF_ADV - x, COL_TX);
     }
 
     void draw_list() {
-        clear_screen(COL_BG);
-        fill_rect(0, 0, SCREEN_W, header_h, COL_HEAD);
-        if (copying) {
-            char buf[MAX_PATH * 2 + 32];
-            scpy(buf, UI_COPY_BANNER_PREFIX, sizeof(buf));
-            scat(buf, copy_src_name, sizeof(buf));
-            scat(buf, UI_COPY_BANNER_MID, sizeof(buf));
-            scat(buf, fs.cwd, sizeof(buf));
-            txt_fit(2, 1, buf, SCREEN_W - 6, COL_HEAD_TX);
-        } else {
-            txt_fit(2, 1, fs.cwd, SCREEN_W - 6 - 40, COL_HEAD_TX);
-            char cnt[32];
-            u2dec((unsigned int)fs.count, cnt);
-            scat(cnt, UI_ITEMS_SUFFIX, sizeof(cnt));
-            txt_right(SCREEN_W - 2, 1, cnt, COL_HEAD_TX);
-        }
-
-        if (fs.count == 0) {
-            txt(4, list_top, UI_EMPTY_DIR, COL_SZ);
-        } else {
-            for (int r = 0; r < nrows; ++r) {
-                int i = scroll_top + r;
-                if (i >= fs.count) break;
-                Entry &it = fs.items[i];
-                int y = list_top + r * row_h;
-                bool is_sel = (i == sel);
-                if (is_sel) fill_rect(0, y, SCREEN_W, row_h, COL_SEL);
-                char disp[MAX_PATH * 2];
-                if (it.is_dir) {
-                    scpy(disp, it.name, sizeof(disp));
-                    scat(disp, "/", sizeof(disp));
-                    txt_fit(2, y, disp, SCREEN_W - 4, is_sel ? COL_SEL_TX : COL_DIR);
-                } else {
-                    txt_fit(2, y, it.name, SCREEN_W - 4 - SIZE_COL_W, is_sel ? COL_SEL_TX : COL_TX);
-                    char sz[24];
-                    human_size(it.size, sz, sizeof(sz));
-                    txt_right(SCREEN_W - 2, y, sz, is_sel ? COL_SEL_TX : COL_SZ);
-                }
-            }
-        }
-
-        /* No permanent footer: press help (or h) for the full key guide.  Only the copy
-         * mode still shows a hint line, because it is a modal state nobody can guess. */
-        if (copying) {
-            fill_rect(0, list_bottom, SCREEN_W, SCREEN_H - list_bottom, COL_FOOTBG);
-            txt(2, list_bottom + 1, UI_COPY_MODE_HINT, COL_TX);
-        }
+        /* No clear_screen: each pane paints every row (including empty tail rows) and
+         * the status/divider cover the rest, so a refresh never blanks the panel. */
+        draw_pane(0);
+        draw_pane(1);
+        fill_rect(PANE_W, 0, PANE_GAP, list_bottom, COL_DIVIDER);
+        draw_status();
     }
 
     /* Full screen key guide, shown with the help key / h. */
     void draw_help() {
-        clear_screen(COL_BG);
         fill_rect(0, 0, SCREEN_W, header_h, COL_HEAD);
-        txt(2, 1, UI_HELP_TITLE, COL_HEAD_TX);
+        txt(3, 1, UI_HELP_TITLE, COL_HEAD_TX);
         const char *const *lines = UI_HELP_LINES;
         const int nlines = (int)(sizeof(UI_HELP_LINES) / sizeof(UI_HELP_LINES[0]));
-        int y = header_h + 1; /* below the title bar, not on top of it */
+        int y = header_h;
         for (int i = 0; i < nlines; ++i) {
             if (y + TEXT_CELL_H > SCREEN_H) break;
+            fill_rect(0, y, SCREEN_W, TEXT_CELL_H, COL_BG);
             txt(2, y, lines[i], COL_TX);
             y += TEXT_CELL_H;
         }
+        if (y < SCREEN_H) fill_rect(0, y, SCREEN_W, SCREEN_H - y, COL_BG);
     }
 
-    void draw_dialog(const char *title, const char *hint) {
-        int bw = 300, bh = 2 + 2 * text_h + 8;
+    /* Two line dialog (title + hint), or three lines when a detail line is set. */
+    void draw_dialog(const char *title, const char *detail, const char *hint) {
+        bool three = detail && detail[0];
+        /* Fixed three-line box: every dialog covers the previous one completely, which
+         * matters now that dialogs are overlays and the screen is not cleared. */
+        int bw = 300, bh = 2 + 3 * text_h + 8;
         int bx = (SCREEN_W - bw) / 2;
         int by = (SCREEN_H - bh) / 2;
         fill_rect(bx, by, bw, bh, COL_DLGB);
         fill_rect(bx + 2, by + 2, bw - 4, bh - 4, COL_DLG);
-        txt_fit(bx + 6, by + 3, title, bw - 12, COL_TX);
-        txt_fit(bx + 6, by + 3 + text_h, hint, bw - 12, COL_SZ);
+        int y = by + 3;
+        txt_fit(bx + 6, y, title, bw - 12, COL_TX);
+        y += text_h;
+        if (three) {
+            char d[MAX_PATH * 2];
+            fit_tail(detail, bw - 12, "~", d, sizeof(d));
+            txt(bx + 6, y, d, COL_DIR);
+        }
+        y += text_h;
+        txt_fit(bx + 6, y, hint, bw - 12, COL_SZ);
+    }
+
+    /* Long-press context menu. */
+    static const char *menu_label(int i) {
+        switch (i) {
+        case 0: return UI_MENU_OPEN;
+        case 1: return UI_MENU_COPY;
+        case 2: return UI_MENU_MOVE;
+        case 3: return UI_MENU_RENAME;
+        case 4: return UI_MENU_DELETE;
+        case 5: return UI_MENU_INFO;
+        default: return UI_MENU_CANCEL;
+        }
+    }
+
+    void draw_menu_item(int i) {
+        if (i < 0 || i >= MENU_COUNT) return;
+        int iy = menu_y + row_h + 2 + i * row_h;
+        bool sel = (i == menu_sel);
+        fill_rect(menu_x + 2, iy, menu_w - 4, row_h, sel ? COL_SEL : COL_DLG);
+        txt(menu_x + 8, iy + 1, menu_label(i), sel ? COL_SEL_TX : COL_TX);
+    }
+
+    void draw_menu() {
+        int x = menu_x, y = menu_y, w = menu_w, h = menu_h;
+        if (w <= 0 || h <= 0) return;
+        fill_rect(x + 3, y + 3, w, h, COL_DIVIDER); /* cheap drop shadow */
+        fill_rect(x, y, w, h, COL_DLGB);
+        fill_rect(x + 1, y + 1, w - 2, h - 2, COL_DLG);
+        fill_rect(x + 1, y + 1, w - 2, row_h, COL_HEAD);
+        txt_fit(x + 6, y + 1, menu_name, w - 12, COL_HEAD_TX);
+        for (int i = 0; i < MENU_COUNT; ++i) draw_menu_item(i);
+    }
+
+    /* Fixed line-number gutter for the code viewer. */
+    int view_gutter_w() const {
+        int n = vline_base + nvlines;
+        if (n < 1) n = 1;
+        int digits = 1;
+        while (n >= 10) {
+            n /= 10;
+            ++digits;
+        }
+        if (digits < 3) digits = 3;
+        if (digits > 5) digits = 5;
+        return 8 + digits * 8;
+    }
+
+    int view_body_top() const { return list_top; }
+    int view_body_h() const { return SCREEN_H - list_top; }
+    int view_text_x() const { return vhex ? 2 : view_gutter_w() + 2; }
+    int view_text_w() const {
+        int w = SCREEN_W - VIEW_SCROLL_W - 1 - view_text_x();
+        return w > 0 ? w : 0;
+    }
+    int view_content_lines() const {
+        if (vhex) return (int)((vwin_len + 7) / 8);
+        return nvlines;
+    }
+    int view_content_h() const { return view_content_lines() * VIEW_LINE_H; }
+    int view_max_scroll() const {
+        int m = view_content_h() - view_body_h();
+        return m > 0 ? m : 0;
+    }
+
+    /* Geometry of the scrollbar thumb.  For a complete file the thumb is the fraction of
+     * the content that is visible and moves linearly with the pixel scroll; for a windowed
+     * file it is the fraction of the file held by the window, and its position follows the
+     * window plus the scroll inside it.  Dragging either form seeks. */
+    void view_thumb(int *out_h, int *out_y) const {
+        int body = view_body_h();
+        int minh = VIEW_SCROLL_MIN;
+        if (minh > body / 2) minh = body / 2;
+        int h, y;
+        if (vwhole) {
+            int content = view_content_h();
+            if (content <= body) {
+                h = body;
+                y = view_body_top();
+            } else {
+                h = (int)((long long)body * body / content);
+                if (h < minh) h = minh;
+                int maxs = content - body;
+                y = view_body_top() + (int)((long long)(body - h) * vscroll_y / maxs);
+            }
+        } else {
+            unsigned int total = vsize ? vsize : 1;
+            h = (int)((unsigned long long)body * vwin_len / total);
+            if (h < minh) h = minh;
+            if (h > body) h = body;
+            unsigned long long pos = vwin_off;
+            int ch = view_content_h();
+            if (ch > body && vwin_len)
+                pos += (unsigned long long)vwin_len * (unsigned int)vscroll_y / (unsigned int)ch;
+            if (pos > total) pos = total;
+            y = view_body_top() + (int)((unsigned long long)(body - h) * pos / total);
+        }
+        *out_h = h;
+        *out_y = y;
+    }
+
+    void view_scroll_thumb(int y, int grab) {
+        int th, ty;
+        view_thumb(&th, &ty);
+        int body = view_body_h();
+        int travel = body - th;
+        if (travel <= 0) return;
+        int pos = y - grab - view_body_top();
+        if (pos < 0) pos = 0;
+        if (pos > travel) pos = travel;
+        if (vwhole) {
+            int maxs = view_max_scroll();
+            vscroll_y = (int)((long long)maxs * pos / travel);
+        } else if (pos >= travel) {
+            /* The bottom of the track means the end of the file, not the empty byte
+             * just past it: load the last window and scroll to its end. */
+            unsigned int chunk = vhex ? VIEW_HEX_CHUNK : VIEW_BUF_MAX;
+            unsigned int off = vsize > chunk ? vsize - chunk : 0;
+            view_load_chunk(off);
+            vscroll_y = view_max_scroll();
+        } else if (pos <= 0) {
+            view_load_chunk(0);
+            vscroll_y = 0;
+        } else {
+            unsigned int total = vsize ? vsize : 1;
+            unsigned int target = (unsigned int)((unsigned long long)total * pos / travel);
+            if (target >= total && total) target = total - 1;
+            if (target >= vwin_off && target < vwin_off + vwin_len) {
+                int ch = view_content_h();
+                int bodyh = view_body_h();
+                if (ch > bodyh && vwin_len)
+                    vscroll_y = (int)((unsigned long long)(target - vwin_off) * ch / vwin_len);
+                else
+                    vscroll_y = 0;
+            } else {
+                view_load_chunk(target);
+                vscroll_y = 0;
+            }
+        }
+        view_clamp(false);
+    }
+
+    /* Load a window at `off` without resetting the scroll position; the caller decides
+     * where the viewport should start afterwards. */
+    void view_parse() {
+        nvlines = 0;
+        vmax_w = 0;
+        int n = (int)vwin_len;
+        int i = 0;
+        while (i < n && nvlines < VIEW_LINE_CAP) {
+            int start = i;
+            while (i < n && vbuf[i] != '\n') ++i;
+            int end = i;
+            if (end > start && vbuf[end - 1] == '\r') --end;
+            int len = end - start;
+            if (len > 65535) len = 65535; /* a 64 KB single-line file still fits the index */
+            vlines[nvlines].off = (unsigned short)start;
+            vlines[nvlines].len = (unsigned short)len;
+            int w = text_width_n(vbuf + start, len, vgb);
+            if (w > vmax_w) vmax_w = w;
+            ++nvlines;
+            if (i < n) ++i;
+        }
+        /* Too many lines for the index: only this prefix is addressable.  It still ends
+         * on a line boundary, so the next window starts with the following line. */
+        if (i < n) vwin_len = (unsigned int)i;
+    }
+
+    void view_load_at(unsigned int off) {
+        if (off > vsize) off = vsize;
+        unsigned int want = vsize - off;
+        if (want > VIEW_BUF_MAX) want = VIEW_BUF_MAX;
+        int n = want ? cur().fs.read_chunk(vfull, off, want, vbuf) : 0;
+        if (n < 0) n = 0;
+        vwin_off = off;
+        vwin_len = (unsigned int)n;
+        vhex = false;
+        nvlines = 0;
+        vmax_w = 0;
+        if (n <= 0) {
+            vwhole = (vwin_off == 0 && vsize == 0);
+            vline_base = 0;
+            return;
+        }
+        if (off == 0) vgb = !is_utf8(vbuf, n);
+        vline_base = vwin_off ? cur().fs.count_lines_before(vfull, vwin_off) : 0;
+        view_parse();
+        vwhole = (vwin_off == 0 && vwin_len == vsize);
+    }
+
+    void view_load_hex_at(unsigned int off) {
+        if (off > vsize) off = vsize;
+        off &= ~7u; /* keep 8-byte hex rows aligned when seeking */
+        unsigned int want = vsize - off;
+        if (want > VIEW_HEX_CHUNK) want = VIEW_HEX_CHUNK;
+        int n = want ? cur().fs.read_chunk(vfull, off, want, vbuf) : 0;
+        if (n < 0) n = 0;
+        vwin_off = off;
+        vwin_len = (unsigned int)n;
+        vwhole = (off == 0 && vwin_len == vsize);
+        vhex = true;
+        nvlines = 0;
+        vmax_w = 0;
+        vline_base = 0;
+    }
+
+    void view_load_chunk(unsigned int off) {
+        if (vhex)
+            view_load_hex_at(off);
+        else
+            view_load_at(off);
+    }
+
+    void view_clamp(bool slide = true) {
+        int body_h = view_body_h();
+        int content_h = view_content_h();
+        int maxy = content_h - body_h;
+        if (maxy < 0) maxy = 0;
+
+        /* Dragging past the top/bottom of a window loads the neighbouring window, so a
+         * large file scrolls continuously instead of stopping at a chunk boundary.  A
+         * scrollbar seek passes slide=false: it already loaded the window it wanted and
+         * must not slide to the next one just because the byte-to-pixel mapping lands near
+         * the edge. */
+        for (int guard = 0; slide && guard < 6; ++guard) {
+            if (vscroll_y > maxy && !vwhole) {
+                unsigned int next = vwin_off + vwin_len;
+                if (vwin_len == 0 || next >= vsize) break;
+                view_load_chunk(next);
+                vscroll_y = 0;
+                content_h = view_content_h();
+                maxy = content_h - body_h;
+                if (maxy < 0) maxy = 0;
+                continue;
+            }
+            if (vscroll_y < 0 && !vwhole && vwin_off > 0) {
+                unsigned int prev = vwin_off > VIEW_BUF_MAX ? vwin_off - VIEW_BUF_MAX : 0;
+                view_load_chunk(prev);
+                content_h = view_content_h();
+                int nmax = content_h - body_h;
+                if (nmax < 0) nmax = 0;
+                vscroll_y = nmax;
+                maxy = nmax;
+                continue;
+            }
+            break;
+        }
+        if (vscroll_y > maxy) vscroll_y = maxy;
+        if (vscroll_y < 0) vscroll_y = 0;
+
+        int maxx = vhex ? 0 : vmax_w - view_text_w() + 8;
+        if (maxx < 0) maxx = 0;
+        if (vxoff > maxx) vxoff = maxx;
+        if (vxoff < 0) vxoff = 0;
+    }
+
+    void draw_view_scrollbar(int body_top, int body_h) {
+        int x = SCREEN_W - VIEW_SCROLL_W;
+        fill_rect(x, body_top, VIEW_SCROLL_W, body_h, COL_HEAD);
+        fill_rect(x, body_top, 1, body_h, COL_DIVIDER);
+        int th, ty;
+        view_thumb(&th, &ty);
+        fill_rect(x + 1, ty, VIEW_SCROLL_W - 2, th, COL_SCROLL_THUMB);
+    }
+
+    /* Format one hex row (8 bytes) into `out`; returns its length. */
+    int hex_row(int row, char *out, int cap) {
+        (void)cap;
+        int p = 0;
+        unsigned int base = vwin_off + (unsigned int)row * 8;
+        u2hex(base & 0xFFFF, 4, out + p);
+        p += 4;
+        out[p++] = ' ';
+        int off = row * 8;
+        int cnt = (int)vwin_len - off;
+        if (cnt > 8) cnt = 8;
+        for (int k = 0; k < 8; ++k) {
+            if (k < cnt) {
+                u2hex(vbuf[off + k], 2, out + p);
+                p += 2;
+            } else {
+                out[p++] = ' ';
+                out[p++] = ' ';
+            }
+            if (k < 7) out[p++] = ' ';
+        }
+        out[p++] = ' ';
+        for (int k = 0; k < cnt; ++k) {
+            unsigned char b = vbuf[off + k];
+            out[p++] = (b >= 32 && b < 127) ? (char)b : '.';
+        }
+        out[p] = 0;
+        return p;
     }
 
     void draw_view() {
-        clear_screen(COL_BG);
         fill_rect(0, 0, SCREEN_W, header_h, COL_HEAD);
-        char head[128];
+        char head[160];
         scpy(head, vname, sizeof(head));
         scat(head, "  [", sizeof(head));
         char num[24];
-        u2dec(voff, num);
+        u2dec(vwin_off, num);
         scat(head, num, sizeof(head));
         scat(head, "/", sizeof(head));
         u2dec(vsize, num);
         scat(head, num, sizeof(head));
         scat(head, "]", sizeof(head));
-        txt_fit(2, 1, head, SCREEN_W - 6, COL_HEAD_TX);
-        int pitch = VIEW_LINE_H;
-        int vrows = (list_bottom - list_top) / pitch;
-        for (int r = 0; r < vrows; ++r) {
-            int i = vtop + r;
-            if (i >= nvlines) break;
-            txt_fit(2, list_top + r * pitch, vlines[i], SCREEN_W - 4, COL_TX);
+#ifdef FM_KEY_DEBUG
+        /* Build marker: the debug build shows "v2" in the viewer header so it is obvious
+         * whether the new ELF is the one running (an old image has no scrollbar either). */
+        txt_fit(3, 1, head, SCREEN_W - 6 - 20, COL_HEAD_TX);
+        txt_right(SCREEN_W - 4, 1, "v2", COL_SZ);
+#else
+        txt_fit(3, 1, head, SCREEN_W - 6, COL_HEAD_TX);
+#endif
+
+        int body_top = view_body_top();
+        int body_h = view_body_h();
+        int gw = vhex ? 0 : view_gutter_w();
+        fill_rect(0, body_top, SCREEN_W, body_h, COL_BG);
+        if (!vhex) {
+            fill_rect(0, body_top, gw, body_h, COL_FOOTBG);
+            fill_rect(gw - 1, body_top, 1, body_h, COL_DIVIDER);
         }
-        fill_rect(0, list_bottom, SCREEN_W, SCREEN_H - list_bottom, COL_FOOTBG);
-        txt(2, list_bottom + 1, "Up/Dn line   left/right block   esc back", COL_TX);
+        draw_view_scrollbar(body_top, body_h);
+
+        int tx = view_text_x();
+        int tw = view_text_w();
+        int vrows = body_h / VIEW_LINE_H + 2;
+        int start = vscroll_y / VIEW_LINE_H;
+        int off = vscroll_y % VIEW_LINE_H;
+
+        /* Code: no wrapping.  vxoff moves the line under the clipped text viewport; the
+         * gutter and scrollbar never move.  Hex rows are generated on the fly from the
+         * loaded bytes, so a 4 KB chunk needs no line table. */
+        set_clip(tx, body_top, tw, body_h);
+        if (vhex) {
+            int rows = view_content_lines();
+            if (rows == 0) {
+                txt(tx, body_top, UI_VIEW_EMPTY, COL_TX);
+            } else {
+                for (int r = 0; r < vrows; ++r) {
+                    int y = body_top + r * VIEW_LINE_H - off;
+                    if (y >= SCREEN_H) break;
+                    int i = start + r;
+                    if (i >= rows) break;
+                    char line[64];
+                    int len = hex_row(i, line, sizeof(line));
+                    draw_text_n(tx, y, (const unsigned char *)line, len, false, COL_TX);
+                }
+            }
+        } else {
+            if (nvlines == 0) {
+                txt(tx, body_top, UI_VIEW_EMPTY, COL_TX);
+            } else {
+                for (int r = 0; r < vrows; ++r) {
+                    int y = body_top + r * VIEW_LINE_H - off;
+                    if (y >= SCREEN_H) break;
+                    int i = start + r;
+                    if (i >= nvlines) break;
+                    VLine &ln = vlines[i];
+                    draw_text_n(tx - vxoff, y, vbuf + ln.off, ln.len, vgb, COL_TX);
+                }
+            }
+        }
+        reset_clip();
+
+        if (!vhex && nvlines > 0) {
+            set_clip(0, body_top, gw - 1, body_h);
+            for (int r = 0; r < vrows; ++r) {
+                int y = body_top + r * VIEW_LINE_H - off;
+                if (y >= SCREEN_H) break;
+                int i = start + r;
+                if (i >= nvlines) break;
+                char ln[16];
+                u2dec((unsigned)(vline_base + i + 1), ln);
+                int w = text_width(ln);
+                txt(gw - 4 - w, y, ln, COL_SZ);
+            }
+            reset_clip();
+        }
     }
 
     void draw_info() {
-        clear_screen(COL_BG);
         fill_rect(0, 0, SCREEN_W, header_h, COL_HEAD);
-        txt(2, 1, UI_INFO_TITLE, COL_HEAD_TX);
+        txt(3, 1, UI_INFO_TITLE, COL_HEAD_TX);
+        /* No bottom status bar on the info page: use the full height for a clean page. */
+        for (int y = list_top; y < SCREEN_H; y += row_h) {
+            int h = SCREEN_H - y;
+            fill_rect(0, y, SCREEN_W, h < row_h ? h : row_h, COL_BG);
+        }
+        Fs &fs = cur().fs;
         if (info_idx < 0 || info_idx >= fs.count) {
             txt(4, list_top, UI_INFO_NONE, COL_TX);
         } else {
@@ -1693,7 +2550,7 @@ struct Browser {
             fs.path_of(it.name, full, MAX_PATH);
             char line[MAX_PATH * 2];
             char num[32];
-            int y = list_top;
+            int y = list_top + 2;
 
             scpy(line, UI_INFO_NAME, sizeof(line));
             scat(line, it.name, sizeof(line));
@@ -1732,8 +2589,6 @@ struct Browser {
             scat(line, it.is_dir ? UI_INFO_DIR : UI_INFO_FILE, sizeof(line));
             txt_fit(4, y, line, SCREEN_W - 8, COL_TX);
         }
-        fill_rect(0, list_bottom, SCREEN_W, SCREEN_H - list_bottom, COL_FOOTBG);
-        txt(2, list_bottom + 1, "", COL_TX);
     }
 
     /* Two decimal digits with a leading zero. */
@@ -1791,6 +2646,7 @@ struct Browser {
         switch (mode) {
         case MODE_VIEW: draw_view(); break;
         case MODE_INFO: draw_info(); break;
+        case MODE_MENU: draw_menu(); break;
         case MODE_INPUT: draw_input(); break;
         case MODE_MSG: draw_msg(); break;
         case MODE_HELP: draw_help(); break;
@@ -1809,145 +2665,108 @@ struct Browser {
         return bad * 100 > n * 3;
     }
 
-    void add_vline(const char *s) {
-        if (nvlines >= 64) return;
-        scpy(vlines[nvlines], s, 88);
-        ++nvlines;
-    }
-
-    /* Eight bytes per row.  The address is printed compactly (low 4 nibbles of the offset)
-     * and the ASCII column is kept: 6 + 23 + 8 = 37 cells, i.e. 296 px of the 320 px panel,
-     * so nothing is truncated. */
-    void hex_dump(const unsigned char *d, int n, unsigned int base) {
-        char line[64];
-        for (int i = 0; i < n; i += 8) {
-            int p = 0;
-            u2hex((base + (unsigned int)i) & 0xFFFF, 4, line + p);
-            p += 4;
-            line[p++] = ' ';
-            int cnt = (n - i) > 8 ? 8 : (n - i);
-            for (int k = 0; k < 8; ++k) {
-                if (k < cnt) {
-                    u2hex(d[i + k], 2, line + p);
-                    p += 2;
-                } else {
-                    line[p++] = ' ';
-                    line[p++] = ' ';
-                }
-                if (k < 7) line[p++] = ' ';
-            }
-            line[p++] = ' ';
-            for (int k = 0; k < cnt; ++k) {
-                unsigned char b = d[i + k];
-                line[p++] = (b >= 32 && b < 127) ? (char)b : '.';
-            }
-            line[p] = 0;
-            add_vline(line);
+    /* Extensions that are always previewed as code, even if a byte heuristic would call
+     * the chunk binary (a .py file is what the user asked to edit, not a hex blob). */
+    static bool force_text_name(const char *name) {
+        int n = slen(name);
+        int dot = -1;
+        for (int i = 0; i < n; ++i)
+            if (name[i] == '.') dot = i;
+        if (dot < 0) return false;
+        const char *e = name + dot + 1;
+        static const char *const exts[] = {"py", "pyw", "c", "h", "cpp", "hpp",
+                                           "lua", "txt", "md", "json", "ini",
+                                           "csv", "log", "sh"};
+        for (int k = 0; k < (int)(sizeof(exts) / sizeof(exts[0])); ++k) {
+            const char *x = exts[k];
+            int i = 0;
+            while (e[i] && x[i] && lower(e[i]) == x[i]) ++i;
+            if (!e[i] && !x[i]) return true;
         }
-    }
-
-    /* Split a chunk into display lines.  `gb` selects GB2312 decoding (Chinese source
-     * files on the calculator are almost always GB2312/GBK, not UTF-8). */
-    void text_dump(const unsigned char *d, int n, bool gb) {
-        char line[200];
-        int p = 0;
-        int i = 0;
-        while (i < n) {
-            unsigned char b = d[i];
-            if (b == '\n') {
-                line[p] = 0;
-                add_vline(line);
-                p = 0;
-                ++i;
-                if (nvlines >= 64) return;
-                continue;
-            }
-            if (b == '\r') {
-                ++i;
-                continue;
-            }
-            if (b < 0x80) {
-                if (p < 190) line[p++] = (char)b;
-                ++i;
-                continue;
-            }
-            int used = 1;
-            unsigned int cp;
-            if (gb) {
-                cp = gb2312_decode(d + i, &used);
-            } else {
-                cp = utf8_next((const char *)(d + i), &used);
-            }
-            if (used < 1) used = 1;
-            i += used;
-            if (p < 190) {
-                /* re-encode the codepoint as UTF-8 so the renderer can decode it again */
-                if (cp < 0x800) {
-                    line[p++] = (char)(0xC0 | (cp >> 6));
-                    if (p < 190) line[p++] = (char)(0x80 | (cp & 0x3F));
-                } else {
-                    line[p++] = (char)(0xE0 | (cp >> 12));
-                    if (p < 190) line[p++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                    if (p < 190) line[p++] = (char)(0x80 | (cp & 0x3F));
-                }
-            }
-        }
-        if (p) {
-            line[p] = 0;
-            add_vline(line);
-        }
+        return false;
     }
 
     void view_load() {
-        static unsigned char buf[VIEW_CHUNK + 16];
+        vwin_off = 0;
+        vwin_len = 0;
+        vwhole = false;
+        vscroll_y = 0;
+        vxoff = 0;
+        vmax_w = 0;
+        vline_base = 0;
+        vhex = false;
         nvlines = 0;
-        char full[MAX_PATH];
-        fs.path_of(vname, full, MAX_PATH);
-        int n = fs.read_chunk(full, voff, VIEW_CHUNK, buf);
-        if (n <= 0) {
-            add_vline(n == 0 ? UI_VIEW_EMPTY : UI_VIEW_FAIL);
-            vtop = 0;
-            return;
-        }
-        if (looks_binary(buf, n)) {
-            hex_dump(buf, n, voff);
+        sb_drag = false;
+        sb_grab = 0;
+        if (vsize == 0) return;
+
+        /* A small probe decides text vs. hex before committing the whole window. */
+        unsigned char probe[2080];
+        int pn = cur().fs.read_chunk(vfull, 0, 2048, probe);
+        if (pn <= 0) return;
+        if (!force_text_name(vname) && looks_binary(probe, pn)) {
+            view_load_hex_at(0);
         } else {
-            /* drop a partial UTF-8 tail so decoding never fails at chunk borders */
-            int cut = n;
-            int trailing = 0;
-            while (cut > 0 && trailing < 4 && ((buf[cut - 1] & 0xC0) == 0x80)) {
-                --cut;
-                ++trailing;
-            }
-            if (cut < n && (trailing == 0 || ((buf[cut - 1] & 0xC0) != 0xC0 && trailing < 3))) {
-                /* keep everything: worst case one replacement char */
-            }
-            /* UTF-8 when the chunk validates, GB2312 otherwise */
-            text_dump(buf, n, !is_utf8(buf, n));
+            vgb = !is_utf8(probe, pn);
+            view_load_at(0);
         }
-        vtop = 0;
+        view_clamp();
+#ifdef FM_KEY_DEBUG
+        {
+            char m[192], num[16];
+            scpy(m, "view open ", sizeof(m));
+            scat(m, vname, sizeof(m));
+            scat(m, " size=", sizeof(m));
+            u2dec(vsize, num);
+            scat(m, num, sizeof(m));
+            scat(m, vhex ? " hex=1" : " hex=0", sizeof(m));
+            scat(m, " lines=", sizeof(m));
+            u2dec((unsigned)nvlines, num);
+            scat(m, num, sizeof(m));
+            scat(m, " win=", sizeof(m));
+            u2dec(vwin_len, num);
+            scat(m, num, sizeof(m));
+            scat(m, " maxy=", sizeof(m));
+            u2dec((unsigned)view_max_scroll(), num);
+            scat(m, num, sizeof(m));
+            scat(m, " textw=", sizeof(m));
+            u2dec((unsigned)view_text_w(), num);
+            scat(m, num, sizeof(m));
+            scat(m, "\n", sizeof(m));
+            LOG(m);
+        }
+#endif
     }
 
     void view_file(int idx) {
+        Fs &fs = cur().fs;
         if (idx < 0 || idx >= fs.count) return;
         scpy(vname, fs.items[idx].name, MAX_NAME);
+        fs.path_of(vname, vfull, MAX_PATH);
         vsize = fs.items[idx].size;
-        voff = 0;
+        touch_active = false;
+        touch_moved = false;
+        sb_drag = false;
         mode = MODE_VIEW;
         view_load();
     }
 
     /* ---------------- messages ---------------- */
-    void show_msg(const char *title, const char *hint, int timeout_ms) {
+    void show_msg(const char *title, const char *detail, const char *hint, int timeout_ms) {
         scpy(msg_title, title, sizeof(msg_title));
-        scpy(msg_hint, hint, sizeof(msg_hint));
+        scpy(msg_detail, detail ? detail : "", sizeof(msg_detail));
+        scpy(msg_hint, hint ? hint : "", sizeof(msg_hint));
         msg_timeout_ms = timeout_ms;
         back_mode = (mode == MODE_INPUT || mode == MODE_MSG) ? MODE_LIST : mode;
         mode = MODE_MSG;
         draw_msg();
     }
 
-    void draw_msg() { draw_dialog(msg_title, msg_hint); }
+    void show_msg(const char *title, const char *hint, int timeout_ms) {
+        show_msg(title, 0, hint, timeout_ms);
+    }
+
+    void draw_msg() { draw_dialog(msg_title, msg_detail, msg_hint); }
 
     /* Blocking message: draws and waits for a key/tap or timeout (port of flash()). */
     void flash(const char *title, const char *hint, int timeout_ms) {
@@ -1955,29 +2774,37 @@ struct Browser {
         int waited = 0;
         while (waited < timeout_ms) {
             unsigned k = in.wait_key(20);
+            if (k == DK_ON) {
+                quit_req = true;
+                break;
+            }
             if (k_is_esc(k) || k_is_enter(k)) {
                 in.wait_release();
                 break;
             }
-            int x, y;
-            if (in.take_tap(&x, &y)) break;
+            if (in.consume_touch()) break;
             waited += 20;
         }
         mode = back_mode;
         redraw();
     }
 
-    /* y/n confirmation (port of confirm()). */
-    bool confirm(const char *title) {
-        show_msg(title, UI_CONFIRM_HINT, 0);
+    /* y/n confirmation (port of confirm()); `detail` adds an optional middle line. */
+    bool confirm(const char *title, const char *detail = 0) {
+        show_msg(title, detail, UI_CONFIRM_HINT, 0);
         for (;;) {
             unsigned k = in.wait_key(100);
             if (!k) {
-                int x, y;
-                in.take_tap(&x, &y);
+                in.consume_touch();
                 continue;
             }
             in.wait_release();
+            if (k == DK_ON) {
+                quit_req = true;
+                mode = back_mode;
+                redraw();
+                return false;
+            }
             if (k_is_letter(k, 'y') || k_is_enter(k)) {
                 mode = back_mode;
                 redraw();
@@ -2025,7 +2852,10 @@ struct Browser {
         draw_input();
         for (;;) {
             unsigned k = in.wait_key(100);
-            if (!k) continue;
+            if (!k) {
+                in.consume_touch();
+                continue;
+            }
             in.wait_release();
             if (k_is_enter(k)) {
                 scpy(out, in_text, cap);
@@ -2033,7 +2863,13 @@ struct Browser {
                 redraw();
                 return true;
             }
-            if (k_is_esc(k) || k == DK_ON) {
+            if (k == DK_ON) {
+                quit_req = true;
+                mode = MODE_LIST;
+                redraw();
+                return false;
+            }
+            if (k_is_esc(k)) {
                 mode = MODE_LIST;
                 redraw();
                 return false;
@@ -2060,21 +2896,63 @@ struct Browser {
     }
 
     /* ---------------- actions ---------------- */
-    void refresh() {
-        /* The current directory is tracked by the app (Fs::chdir / Fs::probe_start_path).
-         * _wgetcurdir() is not consulted here on purpose: on this firmware it returned
-         * "C:\\" after a successful _wchdir() and scribbled over the path buffer. */
-        fs.list_dir(fs.cwd);
-        if (sel >= fs.count) sel = fs.count ? fs.count - 1 : 0;
-        if (sel < 0) sel = 0;
-        clamp_sel();
+    /* The current directory of each pane is tracked by the app (Fs::chdir).  _wgetcurdir()
+     * is not consulted on purpose: on this firmware it returned "C:\\" after a successful
+     * _wchdir() and scribbled over the path buffer.  Every syscall gets an absolute path,
+     * so the two panes never depend on the firmware's single working directory. */
+    void refresh_pane(Panel &p) {
+        p.fs.list_dir(p.fs.cwd);
+        clamp_sel(p);
     }
 
+    void refresh() { refresh_pane(cur()); }
+
+    /* After anything that changes the disk both panes are re-read: the other side may show
+     * the same directory, and the recursive helpers re-use the active pane's entry array. */
+    void refresh_all() {
+        refresh_pane(pane[0]);
+        refresh_pane(pane[1]);
+    }
+
+    /* Put the cursor of `p` on `name` if it is listed (case-insensitive, like FAT). */
+    void select_name(Panel &p, const char *name) {
+        int i = find_ci(p, name);
+        if (i >= 0) {
+            p.sel = i;
+            clamp_sel(p);
+        }
+    }
+
+    static int find_ci(Panel &p, const char *name) {
+        for (int i = 0; i < p.fs.count; ++i)
+            if (!Fs::strcasecmp(p.fs.items[i].name, name)) return i;
+        return -1;
+    }
+
+    /* Go up one level and land on the directory we came from (as MT does). */
     void go_up() {
-        if (fs.chdir("..")) refresh();
+        Panel &p = cur();
+        char came_from[MAX_NAME];
+        came_from[0] = 0;
+        int n = slen(p.fs.cwd);
+        while (n > 0 && p.fs.cwd[n - 1] == '\\') --n;
+        if (n == 0 || p.fs.cwd[n - 1] == ':') return; /* already at the drive root */
+        int s = n;
+        while (s > 0 && p.fs.cwd[s - 1] != '\\') --s;
+        if (n > s) {
+            int k = 0;
+            for (int i = s; i < n && k < MAX_NAME - 1; ++i) came_from[k++] = p.fs.cwd[i];
+            came_from[k] = 0;
+        }
+        if (!p.fs.chdir("..")) return;
+        p.sel = 0;
+        p.scroll_y = 0;
+        refresh();
+        if (came_from[0]) select_name(p, came_from);
     }
 
     void do_cd(const char *target) {
+        Panel &p = cur();
         char t[MAX_PATH];
         scpy(t, target, MAX_PATH);
         /* strip quotes like the Python version */
@@ -2082,188 +2960,229 @@ struct Browser {
             if (t[i] == '"' || t[i] == '\'') t[i] = ' ';
         if (t[0] && t[1] == ':' && !t[2]) {
             /* "C:" -- switch the active drive through the filesystem itself */
-            char rooted[8];
-            rooted[0] = upper(t[0]);
-            rooted[1] = ':';
-            rooted[2] = '\\';
-            rooted[3] = 0;
-            if (fs.chdir(rooted)) refresh();
-            else flash(UI_CANNOT_ENTER, rooted, 1500);
-            return;
+            t[0] = upper(t[0]);
+            t[2] = '\\';
+            t[3] = 0;
         }
-        if (fs.chdir(t)) refresh();
-        else flash(UI_CANNOT_ENTER, t, 1500);
+        if (p.fs.chdir(t)) {
+            p.sel = 0;
+            p.scroll_y = 0;
+            refresh();
+        } else {
+            flash(UI_CANNOT_ENTER, t, 1500);
+        }
     }
 
     void open_sel() {
-        if (sel >= fs.count) {
+        Panel &p = cur();
+        if (p.sel >= p.fs.count) {
             LOG("  open: nothing selected\n");
             return;
         }
-        Entry &it = fs.items[sel];
+        Entry &it = p.fs.items[p.sel];
         if (it.is_dir) {
             LOG("  open: dir\n");
-            if (fs.chdir(it.name)) {
+            if (p.fs.chdir(it.name)) {
+                p.sel = 0;
+                p.scroll_y = 0;
                 refresh();
                 LOG("  open: chdir ok\n");
             } else {
                 LOG("  open: chdir failed\n");
+                flash(UI_CANNOT_ENTER, it.name, 1500);
             }
-        } else if (!copying) {
+        } else {
             LOG("  open: file\n");
-            view_file(sel);
+            view_file(p.sel);
+        }
+    }
+
+    /* Show the active pane's directory in the other pane too. */
+    void sync_other() {
+        Panel &o = oth();
+        if (o.fs.chdir(cur().fs.cwd)) {
+            o.sel = cur().sel;
+            o.scroll_y = cur().scroll_y;
+            refresh_pane(o);
         }
     }
 
     void do_delete() {
-        if (sel >= fs.count) return;
+        Panel &p = cur();
+        if (p.sel >= p.fs.count) return;
         char name[MAX_NAME];
-        scpy(name, fs.items[sel].name, MAX_NAME);
-        bool is_dir = fs.items[sel].is_dir;
-        char title[128];
+        scpy(name, p.fs.items[p.sel].name, MAX_NAME);
+        char title[160];
         scpy(title, UI_DELETE_Q_PRE, sizeof(title));
         scat(title, name, sizeof(title));
         scat(title, UI_DELETE_Q_POST, sizeof(title));
         if (!confirm(title)) return;
         char full[MAX_PATH];
-        fs.path_of(name, full, MAX_PATH);
+        p.fs.path_of(name, full, MAX_PATH);
         /* paint the "working" dialog before starting, like the Python version */
         show_msg(UI_DELETING, name, 0);
-        bool ok = fs.remove_recursive(full, 0);
+        bool ok = p.fs.remove_recursive(full, 0);
         mode = MODE_LIST;
-        if (ok) refresh();
-        else flash(UI_DELETE_FAIL, name, 2000);
+        refresh_all();
+        if (!ok) flash(UI_DELETE_FAIL, name, 2000);
     }
 
     void do_mkdir() {
+        Panel &p = cur();
         char name[MAX_NAME];
         if (!ask_text(UI_MKDIR_PROMPT, "", name, MAX_NAME)) return;
         while (*name && name[slen(name) - 1] == ' ') name[slen(name) - 1] = 0;
         if (!*name) return;
         char full[MAX_PATH];
-        fs.path_of(name, full, MAX_PATH);
-        if (fs.mkdir(full)) refresh();
-        else flash(UI_MKDIR_FAIL, name, 2000);
+        p.fs.path_of(name, full, MAX_PATH);
+        if (p.fs.mkdir(full)) {
+            refresh_all();
+            select_name(p, name);
+        } else {
+            flash(UI_MKDIR_FAIL, name, 2000);
+        }
     }
 
     void do_rename() {
-        if (sel >= fs.count) return;
+        Panel &p = cur();
+        if (p.sel >= p.fs.count) return;
         char name[MAX_NAME];
-        scpy(name, fs.items[sel].name, MAX_NAME);
+        scpy(name, p.fs.items[p.sel].name, MAX_NAME);
         char newname[MAX_NAME];
         if (!ask_text(UI_RENAME_PROMPT, name, newname, MAX_NAME)) return;
         if (!*newname || !strcmp(newname, name)) return;
         char a[MAX_PATH], b[MAX_PATH];
-        fs.path_of(name, a, MAX_PATH);
-        fs.path_of(newname, b, MAX_PATH);
-        if (fs.rename(a, b)) refresh();
-        else flash(UI_RENAME_FAIL, newname, 2000);
+        p.fs.path_of(name, a, MAX_PATH);
+        p.fs.path_of(newname, b, MAX_PATH);
+        if (p.fs.rename(a, b)) {
+            refresh_all();
+            select_name(p, newname);
+        } else {
+            flash(UI_RENAME_FAIL, newname, 2000);
+        }
     }
 
-    void do_copy() {
-        if (sel >= fs.count) return;
-        Entry &it = fs.items[sel];
-        scpy(copy_src_name, it.name, MAX_NAME);
-        fs.path_of(it.name, copy_src, MAX_PATH);
-        copy_src_is_dir = it.is_dir;
-        copying = true;
-        mode = MODE_LIST;
+    /* Is `path` equal to `dir` or somewhere below it?  (case-insensitive, FAT names) */
+    static bool path_within(const char *path, const char *dir) {
+        int n = slen(dir);
+        while (n > 0 && dir[n - 1] == '\\') --n;
+        for (int i = 0; i < n; ++i)
+            if (lower(path[i]) != lower(dir[i])) return false;
+        return path[n] == 0 || path[n] == '\\';
     }
 
-    void copy_confirm() {
-        char dst[MAX_PATH];
-        fs.path_of(copy_src_name, dst, MAX_PATH);
-        bool is_dir = copy_src_is_dir;
-        char src[MAX_PATH];
-        scpy(src, copy_src, MAX_PATH);
+    /* Copy (move = false) or move the active selection into the other pane's directory:
+     * the dual pane workflow, no separate "paste" mode needed. */
+    void do_transfer(bool move) {
+        Panel &a = cur();
+        Panel &b = oth();
+        if (a.sel >= a.fs.count) return;
         char name[MAX_NAME];
-        scpy(name, copy_src_name, MAX_NAME);
-        copying = false;
-        copy_src[0] = 0;
-        if (!strcmp(src, dst)) {
+        scpy(name, a.fs.items[a.sel].name, MAX_NAME);
+        bool is_dir = a.fs.items[a.sel].is_dir;
+        char src[MAX_PATH], dst[MAX_PATH];
+        a.fs.path_of(name, src, MAX_PATH);
+        b.fs.path_of(name, dst, MAX_PATH);
+
+        if (!Fs::strcasecmp(a.fs.cwd, b.fs.cwd)) {
             flash(UI_COPY_SAME, name, 2000);
             return;
         }
-        show_msg(UI_COPYING, name, 0);
-        bool ok = is_dir ? fs.copy_recursive(src, dst, 0) : fs.copy_file(src, dst);
-        mode = MODE_LIST;
-        if (ok) {
-            char t[128];
-            scpy(t, UI_COPIED, sizeof(t));
-            scat(t, name, sizeof(t));
-            flash(t, fs.cwd, 1500);
-            refresh();
+        if (is_dir && path_within(b.fs.cwd, src)) {
+            flash(UI_TARGET_INSIDE, name, 2000);
+            return;
+        }
+
+        char title[160];
+        scpy(title, move ? UI_MOVE_Q_PRE : UI_COPY_Q_PRE, sizeof(title));
+        scat(title, name, sizeof(title));
+        scat(title, UI_XFER_Q_POST, sizeof(title));
+        char detail[MAX_PATH + 16];
+        scpy(detail, UI_XFER_TO, sizeof(detail));
+        scat(detail, b.fs.cwd, sizeof(detail));
+        if (!confirm(title, detail)) return;
+        if (find_ci(b, name) >= 0) {
+            char q[160];
+            scpy(q, UI_OVERWRITE_Q_PRE, sizeof(q));
+            scat(q, name, sizeof(q));
+            scat(q, UI_OVERWRITE_Q_POST, sizeof(q));
+            if (!confirm(q)) return;
+        }
+
+        show_msg(move ? UI_MOVING : UI_COPYING, detail, name, 0);
+        bool ok;
+        if (move) {
+            /* same drive: a rename is instant; otherwise copy, then delete the source */
+            ok = a.fs.rename(src, dst);
+            if (!ok) {
+                ok = is_dir ? a.fs.copy_recursive(src, dst, 0) : a.fs.copy_file(src, dst);
+                if (ok) ok = a.fs.remove_recursive(src, 0);
+            }
         } else {
-            flash(UI_COPY_FAIL, name, 2000);
+            ok = is_dir ? a.fs.copy_recursive(src, dst, 0) : a.fs.copy_file(src, dst);
+        }
+        mode = MODE_LIST;
+        refresh_all();
+        if (ok) {
+            select_name(b, name);
+            char t[160];
+            scpy(t, move ? UI_MOVED : UI_COPIED, sizeof(t));
+            scat(t, name, sizeof(t));
+            flash(t, b.fs.cwd, 1200);
+        } else {
+            flash(move ? UI_MOVE_FAIL : UI_COPY_FAIL, name, 2000);
         }
     }
 
-    void copy_cancel() {
-        copying = false;
-        copy_src[0] = 0;
-        copy_src_name[0] = 0;
+    void switch_pane(int p) {
+        if (p != active) active = p;
     }
 
     /* ---------------- key dispatch ---------------- */
     bool on_key_list(unsigned k, bool *quit) {
+        if (k == DK_ON) {
+            LOG("  act: quit (On)\n");
+            *quit = true;
+            return true;
+        }
         if (help_mode) {
             help_mode = false; /* any key closes the help page */
             return true;
         }
-        if (copying) {
-            if (k_is_up(k)) {
-                --sel;
-                clamp_sel();
-                return true;
-            }
-            if (k_is_down(k)) {
-                ++sel;
-                clamp_sel();
-                return true;
-            }
-            if (k_is_enter(k) || k_is_right(k)) {
-                if (sel < fs.count && fs.items[sel].is_dir) {
-                    if (fs.chdir(fs.items[sel].name)) refresh();
-                }
-                return true;
-            }
-            if (k_is_left(k) || k_is_letter(k, 'u')) {
-                go_up();
-                return true;
-            }
-            if (k_is_letter(k, 'y')) {
-                copy_confirm();
-                return true;
-            }
-            if (k_is_esc(k) || k_is_letter(k, 'q')) {
-                copy_cancel();
-                return true;
-            }
-            return false;
-        }
+        Panel &p = cur();
         if (k_is_up(k)) {
             LOG("  act: sel-\n");
-            --sel;
-            clamp_sel();
+            --p.sel;
+            clamp_sel(p);
             return true;
         }
         if (k_is_down(k)) {
             LOG("  act: sel+\n");
-            ++sel;
-            clamp_sel();
+            ++p.sel;
+            clamp_sel(p);
             return true;
         }
-        if (k_is_enter(k) || k_is_right(k)) {
+        if (k_is_left(k)) {
+            LOG("  act: pane L\n");
+            switch_pane(0);
+            return true;
+        }
+        if (k_is_right(k)) {
+            LOG("  act: pane R\n");
+            switch_pane(1);
+            return true;
+        }
+        if (k_is_enter(k) || k_is_letter(k, 'v')) {
             LOG("  act: open\n");
             open_sel();
             return true;
         }
-        if (k_is_left(k) || k_is_letter(k, 'u')) {
+        if (k_is_letter(k, 'u') || k_is_esc(k)) {
             LOG("  act: up\n");
             go_up();
             return true;
         }
-        if (k_is_esc(k) || k_is_letter(k, 'q')) {
+        if (k_is_letter(k, 'q')) {
             LOG("  act: quit?\n");
             if (confirm(UI_QUIT_Q)) {
                 LOG("  act: quit yes\n");
@@ -2273,23 +3192,28 @@ struct Browser {
             }
             return true;
         }
-        if (k_is_letter(k, 'v')) {
-            open_sel();
-            return true;
-        }
         if (k_is_letter(k, 'i')) {
-            if (sel < fs.count) {
-                info_idx = sel;
+            if (p.sel < p.fs.count) {
+                info_idx = p.sel;
                 mode = MODE_INFO;
             }
             return true;
         }
-        if (k_is_letter(k, 'x')) {
+        if (k_is_bs(k) || k_is_letter(k, 'x')) {
+            LOG("  act: delete\n");
             do_delete();
             return true;
         }
         if (k_is_letter(k, 'c')) {
-            do_copy();
+            do_transfer(false);
+            return true;
+        }
+        if (k_is_letter(k, 'o')) {
+            do_transfer(true);
+            return true;
+        }
+        if (k_is_letter(k, 's')) {
+            sync_other();
             return true;
         }
         if (k_is_letter(k, 'm')) {
@@ -2297,7 +3221,7 @@ struct Browser {
             return true;
         }
         if (k_is_letter(k, 'r')) {
-            refresh();
+            refresh_all();
             return true;
         }
         if (k_is_letter(k, 'h') || k == DK_HELP) {
@@ -2308,39 +3232,101 @@ struct Browser {
             do_rename();
             return true;
         }
+        return false;
+    }
+
+    bool on_key_view(unsigned k, bool *quit) {
         if (k == DK_ON) {
             *quit = true;
+            return true;
+        }
+        if (k_is_up(k)) {
+            vscroll_y -= VIEW_LINE_H;
+            view_clamp();
+            return true;
+        }
+        if (k_is_down(k)) {
+            vscroll_y += VIEW_LINE_H;
+            view_clamp();
+            return true;
+        }
+        if (k_is_left(k)) {
+            if (vhex) {
+                if (vwin_off > 0) {
+                    unsigned int prev = vwin_off > VIEW_HEX_CHUNK ? vwin_off - VIEW_HEX_CHUNK : 0;
+                    view_load_hex_at(prev);
+                    vscroll_y = 0;
+                    view_clamp();
+                }
+            } else {
+                vxoff -= 32;
+                view_clamp();
+            }
+            return true;
+        }
+        if (k_is_right(k)) {
+            if (vhex) {
+                if (vwin_off + vwin_len < vsize) {
+                    view_load_hex_at(vwin_off + vwin_len);
+                    vscroll_y = 0;
+                    view_clamp();
+                }
+            } else {
+                vxoff += 32;
+                view_clamp();
+            }
+            return true;
+        }
+        if (k_is_enter(k) || k == DK_SPACE) {
+            vscroll_y += view_body_h();
+            view_clamp();
+            return true;
+        }
+        if (k_is_esc(k) || k_is_bs(k)) {
+            mode = MODE_LIST;
+            touch_active = false;
+            touch_moved = false;
+            sb_drag = false;
             return true;
         }
         return false;
     }
 
-    bool on_key_view(unsigned k, bool *quit) {
-        (void)quit;
-        if (k_is_up(k)) {
-            if (vtop > 0) --vtop;
+    bool on_key_info(unsigned k, bool *quit) {
+        if (k == DK_ON) {
+            *quit = true;
             return true;
+        }
+        if (k_is_esc(k) || k_is_enter(k) || k_is_left(k) || k_is_bs(k)) {
+            mode = MODE_LIST;
+            return true;
+        }
+        return false;
+    }
+
+    bool on_key_menu(unsigned k, bool *quit) {
+        if (k == DK_ON) {
+            *quit = true;
+            return true;
+        }
+        if (k_is_up(k)) {
+            int old = menu_sel;
+            --menu_sel;
+            if (menu_sel < 0) menu_sel = MENU_COUNT - 1;
+            draw_menu_item(old);
+            draw_menu_item(menu_sel);
+            return false; /* the two rows are repainted in place, no full menu flash */
         }
         if (k_is_down(k)) {
-            int vrows = (list_bottom - list_top) / VIEW_LINE_H;
-            if (vtop + vrows < nvlines) ++vtop;
-            return true;
+            int old = menu_sel;
+            ++menu_sel;
+            if (menu_sel >= MENU_COUNT) menu_sel = 0;
+            draw_menu_item(old);
+            draw_menu_item(menu_sel);
+            return false;
         }
-        if (k_is_left(k)) {
-            if (voff >= VIEW_CHUNK) {
-                voff -= VIEW_CHUNK;
-                view_load();
-            } else if (voff > 0) {
-                voff = 0;
-                view_load();
-            }
-            return true;
-        }
-        if (k_is_right(k) || k_is_enter(k)) {
-            if (voff + VIEW_CHUNK < vsize) {
-                voff += VIEW_CHUNK;
-                view_load();
-            }
+        if (k_is_enter(k)) {
+            menu_activate(menu_sel);
             return true;
         }
         if (k_is_esc(k) || k_is_bs(k)) {
@@ -2350,11 +3336,302 @@ struct Browser {
         return false;
     }
 
-    bool on_key_info(unsigned k, bool *quit) {
-        (void)quit;
-        if (k_is_esc(k) || k_is_enter(k) || k_is_left(k)) {
-            mode = MODE_LIST;
+    /* ---------------- touch ---------------- */
+    int pane_at_x(int x) const { return (x >= PANE_W + PANE_GAP / 2) ? 1 : 0; }
+
+    /* Row under a screen y, or -1 outside the list viewport. */
+    int row_at(int p, int y) const {
+        if (y < list_top || y >= list_view_bottom) return -1;
+        int i = (pane[p].scroll_y + (y - list_top)) / row_h;
+        if (i < 0 || i >= pane[p].fs.count) return -1;
+        return i;
+    }
+
+    void open_menu(int idx) {
+        if (idx < 0 || idx >= cur().fs.count) return;
+        cur().sel = idx;
+        clamp_sel(cur());
+        scpy(menu_name, cur().fs.items[idx].name, sizeof(menu_name));
+        menu_target = idx;
+        menu_sel = 0;
+        menu_w = 200;
+        menu_h = (1 + MENU_COUNT) * row_h + 6;
+        menu_x = (SCREEN_W - menu_w) / 2;
+        menu_y = (SCREEN_H - menu_h) / 2;
+        touch_active = false;
+        touch_hold_ms = 0;
+        draw_list(); /* show the selected row under the menu */
+        mode = MODE_MENU;
+    }
+
+    /* -2 = tap outside the box, -1 = title bar/inside but not an item. */
+    int menu_hit(int x, int y) const {
+        if (x < menu_x || x >= menu_x + menu_w || y < menu_y || y >= menu_y + menu_h) return -2;
+        int rel = y - (menu_y + row_h + 2);
+        if (rel < 0) return -1;
+        int i = rel / row_h;
+        return (i >= 0 && i < MENU_COUNT) ? i : -1;
+    }
+
+    void menu_activate(int item) {
+        int idx = menu_target;
+        mode = MODE_LIST;
+        if (idx < 0 || idx >= cur().fs.count) return;
+        cur().sel = idx;
+        clamp_sel(cur());
+        switch (item) {
+        case 0: open_sel(); break;
+        case 1: do_transfer(false); break;
+        case 2: do_transfer(true); break;
+        case 3: do_rename(); break;
+        case 4: do_delete(); break;
+        case 5:
+            info_idx = idx;
+            mode = MODE_INFO;
+            break;
+        default: break;
+        }
+    }
+
+    /* Touch handling: tap selects (a tap on the selected row opens it), dragging
+     * scrolls the pane by pixels, and holding still opens the context menu. */
+    bool handle_touch(int x, int y, bool down, bool moved, bool up) {
+        if (down && !moved && touch_suppress_up) {
+            /* The release after the long press was lost; a new touch means the menu is
+             * now being operated normally. */
+            touch_suppress_up = false;
+            touch_active = false;
+        }
+        if (up && touch_suppress_up) {
+            touch_suppress_up = false;
+            touch_active = false;
             return true;
+        }
+        if (mode == MODE_MENU) {
+            if (up) {
+                int item = menu_hit(x, y);
+                if (item >= 0) {
+                    menu_activate(item);
+                    return true;
+                }
+                if (item == -2) {
+                    mode = MODE_LIST;
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (help_mode) {
+            if (up) {
+                help_mode = false;
+                return true;
+            }
+            return false;
+        }
+        if (mode == MODE_INFO) {
+            if (up) {
+                mode = MODE_LIST;
+                return true;
+            }
+            return false;
+        }
+        if (mode == MODE_VIEW) {
+            /* The whole preview is a pixel scroller: dragging anywhere (except the
+             * scrollbar) moves vertically, and horizontally for code.  Hex rows are
+             * generated from the loaded bytes, so they scroll the same way.  The
+             * scrollbar at the right edge is a separate grab target. */
+            if (down) {
+                if (!touch_active) {
+                    touch_active = true;
+                    touch_start_x = x;
+                    touch_start_y = y;
+                    touch_last_x = x;
+                    touch_last_y = y;
+                    touch_moved = false;
+                    sb_drag = (x >= SCREEN_W - VIEW_SCROLL_W - 4 && y >= list_top);
+#ifdef FM_KEY_DEBUG
+                    {
+                        char m[112], num[16];
+                        scpy(m, "view down x=", sizeof(m));
+                        u2dec((unsigned)x, num);
+                        scat(m, num, sizeof(m));
+                        scat(m, " y=", sizeof(m));
+                        u2dec((unsigned)y, num);
+                        scat(m, num, sizeof(m));
+                        scat(m, sb_drag ? " sb=1" : " sb=0", sizeof(m));
+                        scat(m, "\n", sizeof(m));
+                        LOG(m);
+                    }
+#endif
+                    if (sb_drag) {
+                        int th, ty;
+                        view_thumb(&th, &ty);
+                        if (y >= ty && y < ty + th) {
+                            sb_grab = y - ty;
+                        } else {
+                            sb_grab = th / 2;
+                            view_scroll_thumb(y, sb_grab);
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                if (sb_drag) {
+                    view_scroll_thumb(y, sb_grab);
+                    return true;
+                }
+                int dx = x - touch_last_x;
+                int dy = y - touch_last_y;
+                int adx = x - touch_start_x;
+                int ady = y - touch_start_y;
+                if (adx < 0) adx = -adx;
+                if (ady < 0) ady = -ady;
+                int before_y = vscroll_y, before_x = vxoff;
+                if (!touch_moved) {
+                    if (adx > 2 || ady > 2) {
+                        touch_moved = true;
+                        vscroll_y -= (y - touch_start_y);
+                        if (!vhex) vxoff -= (x - touch_start_x);
+#ifdef FM_KEY_DEBUG
+                        char m[112], num[16];
+                        scpy(m, "view drag start vscroll=", sizeof(m));
+                        u2dec((unsigned)(vscroll_y < 0 ? 0 : vscroll_y), num);
+                        scat(m, num, sizeof(m));
+                        scat(m, " vxoff=", sizeof(m));
+                        u2dec((unsigned)(vxoff < 0 ? 0 : vxoff), num);
+                        scat(m, num, sizeof(m));
+                        scat(m, "\n", sizeof(m));
+                        LOG(m);
+#endif
+                    }
+                } else {
+                    vscroll_y -= dy;
+                    if (!vhex) vxoff -= dx;
+                }
+                touch_last_x = x;
+                touch_last_y = y;
+                if (touch_moved) {
+                    view_clamp();
+                    if (vscroll_y != before_y || vxoff != before_x) return true;
+                }
+                return false;
+            }
+            if (up) {
+#ifdef FM_KEY_DEBUG
+                {
+                    char m[128], num[16];
+                    scpy(m, "view up vscroll=", sizeof(m));
+                    u2dec((unsigned)(vscroll_y < 0 ? 0 : vscroll_y), num);
+                    scat(m, num, sizeof(m));
+                    scat(m, " vxoff=", sizeof(m));
+                    u2dec((unsigned)(vxoff < 0 ? 0 : vxoff), num);
+                    scat(m, num, sizeof(m));
+                    scat(m, touch_moved ? " moved=1" : " moved=0", sizeof(m));
+                    scat(m, "\n", sizeof(m));
+                    LOG(m);
+                }
+#endif
+                touch_active = false;
+                touch_moved = false;
+                sb_drag = false;
+                return false;
+            }
+            return false;
+        }
+        if (mode != MODE_LIST) return false;
+
+        if (down) {
+            if (!touch_active) {
+                touch_active = true;
+                touch_start_x = x;
+                touch_start_y = y;
+                touch_last_y = y;
+                touch_moved = false;
+                touch_long_fired = false;
+                touch_hold_ms = 0;
+                touch_pane = pane_at_x(x);
+                touch_in_list = (y >= list_top && y < list_view_bottom);
+                touch_idx = row_at(touch_pane, y);
+                touch_was_active = (touch_pane == active);
+                touch_was_selected =
+                    (touch_idx >= 0 && touch_was_active && touch_idx == pane[touch_pane].sel);
+                if (!touch_was_active) {
+                    switch_pane(touch_pane);
+                    return true;
+                }
+                return false;
+            }
+            int dx = x - touch_start_x;
+            int dy = y - touch_start_y;
+            if (dx < 0) dx = -dx;
+            if (dy < 0) dy = -dy;
+            if (!touch_moved && (dx > 6 || dy > 6)) {
+                touch_moved = true;
+                if (touch_in_list) {
+                    int before = pane[touch_pane].scroll_y;
+                    scroll_pane(pane[touch_pane], -(y - touch_start_y));
+                    touch_last_y = y;
+                    return pane[touch_pane].scroll_y != before;
+                }
+                touch_last_y = y;
+                return false;
+            }
+            if (touch_moved) {
+                int d = y - touch_last_y;
+                touch_last_y = y;
+                if (d && touch_in_list) {
+                    int before = pane[touch_pane].scroll_y;
+                    scroll_pane(pane[touch_pane], -d);
+                    return pane[touch_pane].scroll_y != before;
+                }
+            }
+            return false;
+        }
+
+        if (up) {
+            if (touch_active) {
+                bool tap = !touch_moved && !touch_long_fired;
+                int p = touch_pane;
+                int idx = touch_idx;
+                bool was_act = touch_was_active;
+                bool was_sel = touch_was_selected;
+                touch_active = false;
+                touch_moved = false;
+                touch_hold_ms = 0;
+                if (tap && idx >= 0) {
+                    if (was_sel && was_act) {
+                        open_sel();
+                    } else {
+                        pane[p].sel = idx;
+                        clamp_sel(pane[p]);
+                    }
+                    return true;
+                }
+                return false;
+            }
+            /* The down sample may have been coalesced with the up one. */
+            if (!moved) {
+                int p = pane_at_x(x);
+                int idx = row_at(p, y);
+                bool was_act = (p == active);
+                bool was_sel = (idx >= 0 && was_act && idx == pane[p].sel);
+                if (!was_act) {
+                    switch_pane(p);
+                    if (idx >= 0) {
+                        pane[p].sel = idx;
+                        clamp_sel(pane[p]);
+                    }
+                    return true;
+                }
+                if (idx >= 0) {
+                    if (was_sel) open_sel();
+                    else {
+                        pane[p].sel = idx;
+                        clamp_sel(pane[p]);
+                    }
+                    return true;
+                }
+            }
         }
         return false;
     }
@@ -2371,11 +3648,12 @@ struct Browser {
     void run() {
         boot_step(1);
         LOG("picking starting directory\n");
-        fs.get_cwd();
+        pane[0].fs.get_cwd();
+        scpy(pane[1].fs.cwd, pane[0].fs.cwd, MAX_PATH);
         BOOT_SAY("fm: cwd\n");
         boot_step(2);
         LOG("first list_dir\n");
-        refresh();
+        refresh_all();
         BOOT_SAY("fm: listed\n");
         boot_step(3);
         mode = MODE_LIST;
@@ -2391,7 +3669,7 @@ struct Browser {
         BOOT_SAY("fm: input thread\n");
         boot_step(5);
         for (;;) {
-            unsigned k = in.wait_key(60);
+            unsigned k = in.wait_key(16);
             bool acted = false;
             bool quit = false;
             if (k) {
@@ -2419,24 +3697,31 @@ struct Browser {
                 if (mode == MODE_LIST) acted = on_key_list(k, &quit);
                 else if (mode == MODE_VIEW) acted = on_key_view(k, &quit);
                 else if (mode == MODE_INFO) acted = on_key_info(k, &quit);
+                else if (mode == MODE_MENU) acted = on_key_menu(k, &quit);
             }
-            int x, y;
-            if (in.take_tap(&x, &y)) {
-                if (mode == MODE_LIST && !copying && y >= list_top && y < list_bottom) {
-                    int r = (y - list_top) / row_h;
-                    int i = scroll_top + r;
-                    if (i >= 0 && i < fs.count) {
-                        sel = i;
-                        clamp_sel();
-                        open_sel();
+            int tx, ty;
+            bool tdown, tmoved, tup;
+            Mode before_touch = mode;
+            while (in.take_touch(&tx, &ty, &tdown, &tmoved, &tup))
+                acted = handle_touch(tx, ty, tdown, tmoved, tup) || acted;
+            /* A tap may have opened a viewer/dialog; do not let the rest of a fast
+             * double-tap (queued by the event thread) immediately close it again. */
+            if (mode != before_touch) in.consume_touch();
+
+            /* No touch event means the finger is resting still: count towards long press. */
+            if (mode == MODE_LIST && touch_active && !touch_moved && !touch_long_fired) {
+                touch_hold_ms += 4;
+                if (touch_hold_ms >= 500) {
+                    touch_long_fired = true;
+                    if (touch_in_list && touch_idx >= 0) {
+                        open_menu(touch_idx);
+                        touch_suppress_up = true;
                         acted = true;
                     }
-                } else if (mode == MODE_VIEW || mode == MODE_INFO) {
-                    mode = MODE_LIST;
-                    acted = true;
                 }
             }
-            if (quit) {
+
+            if (quit || quit_req) {
                 shutdown();
                 return;
             }
@@ -2455,9 +3740,11 @@ static Browser g_browser;
 int main() {
     /* Keep the app alive: the SDK's own samples all disable the idle power-off.
      * 85 == SYSVAR_SYSPWCTRL, 2 == SET, 1 == TRUE. */
+    LOG("fm build: viewer v2, direct framebuffer + windowed scroller\n");
     LOG("fm.elf boot: main entered\n");
     SetSystemVariable(85, 2, 1);
     LOG("SetSystemVariable ok\n");
+    fb_init();
     boot_step(0);
     g_browser.run();
     /* Returning from main is how the SDK's doom/nofrendo ports leave the app. */

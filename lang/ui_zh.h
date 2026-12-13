@@ -10,24 +10,23 @@
 #define UI_LANG_H
 
 /* list view */
-#define UI_ITEMS_SUFFIX " 项"
 #define UI_EMPTY_DIR "（空目录）"
-#define UI_COPY_BANNER_PREFIX "把"
-#define UI_COPY_BANNER_MID "复制到"
-#define UI_COPY_MODE_HINT "复制模式：回车=粘贴到此处  esc=取消"
+#define UI_STATUS_DIR "<目录>"
 
 /* help page */
 #define UI_HELP_TITLE "帮助"
 static const char *const UI_HELP_LINES[] = {
-    " esc          退出程序",
     " 上/下        移动选择",
-    " 回车 / 右    打开文件或进入目录",
-    " 左           返回上一级",
-    " help / h     显示或隐藏本页",
-    " v 查看   i 信息   r 刷新",
-    " x 删除   c 复制   y 重命名   m 新建",
-    " 查看器：上/下 翻行  左/右 翻块",
-    "         esc 返回",
+    " 左/右        切换到左栏/右栏",
+    " 回车 / v     打开文件或进入目录",
+    " Esc/u        返回上一级",
+    " c 复制到对侧   o 移动到对侧",
+    " s 对侧打开本目录   r 刷新",
+    " Del/x 删除   y 重命名   m 新建目录",
+    " i 信息   help / h 本页   On 退出",
+    " 触屏：点选，拖动滚动",
+    " 长按一行弹出操作菜单",
+    " 查看器：拖动/滚动条  esc 返回",
     " 对话框：回车=是  esc=否",
 };
 
@@ -47,6 +46,13 @@ static const char *const UI_HELP_LINES[] = {
 #define UI_VIEW_EMPTY "(空文件或读取失败)"
 #define UI_VIEW_FAIL "(读取失败)"
 #define UI_CONFIRM_HINT "回车/y = 是    esc/n = 否"
+#define UI_MENU_OPEN "打开"
+#define UI_MENU_COPY "复制到对侧"
+#define UI_MENU_MOVE "移动到对侧"
+#define UI_MENU_RENAME "重命名"
+#define UI_MENU_DELETE "删除"
+#define UI_MENU_INFO "信息"
+#define UI_MENU_CANCEL "取消"
 #define UI_CANNOT_ENTER "无法进入"
 #define UI_DELETE_Q_PRE "删除 '"
 #define UI_DELETE_Q_POST "'？"
@@ -56,10 +62,20 @@ static const char *const UI_HELP_LINES[] = {
 #define UI_MKDIR_FAIL "创建失败"
 #define UI_RENAME_PROMPT "重命名为"
 #define UI_RENAME_FAIL "重命名失败"
-#define UI_COPY_SAME "目标与源相同"
+#define UI_COPY_SAME "两栏是同一目录"
+#define UI_TARGET_INSIDE "目标在源目录之内"
+#define UI_COPY_Q_PRE "复制 '"
+#define UI_MOVE_Q_PRE "移动 '"
+#define UI_XFER_Q_POST "' 到对侧？"
+#define UI_XFER_TO "→ "
+#define UI_OVERWRITE_Q_PRE "'"
+#define UI_OVERWRITE_Q_POST "' 已存在，覆盖？"
 #define UI_COPYING "正在复制，请稍候"
 #define UI_COPIED "已复制："
 #define UI_COPY_FAIL "复制失败"
+#define UI_MOVING "正在移动，请稍候"
+#define UI_MOVED "已移动："
+#define UI_MOVE_FAIL "移动失败"
 #define UI_QUIT_Q "退出文件管理器？"
 
 #endif
