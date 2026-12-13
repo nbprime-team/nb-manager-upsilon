@@ -19,7 +19,7 @@ hex 预览、代码预览。
 
 ### 下载
 
-预编译 ELF 见 [Release v1.1](https://github.com/nbprime-team/nb-manager-upsilon/releases/tag/v1.1)：
+预编译 ELF 和详细信息见 [Release v1.1](https://github.com/nbprime-team/nb-manager-upsilon/releases/tag/v1.1)
 
 ***
 
