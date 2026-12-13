@@ -7,4 +7,4 @@ nb-manager-upsilon 是用于 upsilon(HP Prime port) 的文件管理器。
 
 ### 特色
 
-双栏操作，比较方便。
+双栏操作，完全的触屏支持，比较方便。
